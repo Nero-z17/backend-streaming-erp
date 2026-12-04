@@ -1,113 +1,785 @@
+// ============================================================================
+// backend/routes/subscriptions.js
+// Rôle : Cœur métier de Nero Compta V2.
+//        - Gère les abonnements streaming (avec profil) et services DIRECT (sans profil)
+//        - Synchronise automatiquement le statut EXPIRED dès que end_date est dépassée
+//        - Enregistre chaque versement dans la table Payment et recalcule amount_paid
+//          + payment_status de manière atomique (prisma.$transaction)
+//        - Gère le renouvellement 1-clic (chaînage renewed_from_id pour la LTV)
+//        - Génère le message + lien WhatsApp de livraison d'accès en 1 clic
+// ============================================================================
+
 import express from 'express';
 import prisma from '../db.js';
+import { calculateEndDate } from '../utils/dateUtils.js';
+import { decrypt } from '../utils/crypto.js';
+import { logActivity } from '../utils/activityLogger.js';
 
 const router = express.Router();
 
+// Liste des modes de paiement autorisés par l'enum Prisma PaymentMethod
+const VALID_PAYMENT_METHODS = ['MTN_MOMO', 'ORANGE_MONEY', 'CASH', 'CARD', 'OTHER'];
+
+/**
+ * Calcule le statut de paiement d'un abonnement à partir de son prix négocié
+ * et du montant réellement encaissé.
+ */
+function computePaymentStatus(agreedPrice, amountPaid) {
+  if (amountPaid >= agreedPrice) return 'PAID';
+  if (amountPaid > 0) return 'PARTIAL';
+  return 'PENDING';
+}
+
+/**
+ * Passe automatiquement en statut 'EXPIRED' tous les abonnements encore marqués
+ * 'ACTIVE' dont la date de fin est strictement antérieure à aujourd'hui (00:00).
+ * Résout définitivement le bug de la V1 où status_subs restait 'ACTIVE' à vie.
+ */
+async function syncExpiredSubscriptions(userId) {
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+
+  await prisma.subscription.updateMany({
+    where: {
+      user_id: userId,
+      deleted_at: null,
+      status: 'ACTIVE',
+      end_date: { lt: startOfToday },
+    },
+    data: { status: 'EXPIRED' },
+  });
+}
+
+// ============================================================================
+// 1. SUPPRESSION D'UN PAIEMENT ERRONÉ (placée avant /:id pour éviter tout conflit)
+// ============================================================================
+
+/**
+ * DELETE /api/subscriptions/payments/:paymentId
+ * Soft Delete d'un paiement saisi par erreur, puis recalcul atomique du
+ * montant payé et du statut de paiement de l'abonnement parent.
+ */
+router.delete('/payments/:paymentId', async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+
+    // Vérification anti-IDOR sur le paiement
+    const payment = await prisma.payment.findFirst({
+      where: { id: paymentId, user_id: req.user.id, deleted_at: null },
+      include: { subscription: true },
+    });
+
+    if (!payment) {
+      return res.status(404).json({ error: "Paiement introuvable." });
+    }
+
+    // Transaction atomique : Soft Delete du paiement + recalcul exact du total payé
+    const updatedSub = await prisma.$transaction(async (tx) => {
+      await tx.payment.update({
+        where: { id: paymentId },
+        data: { deleted_at: new Date() },
+      });
+
+      // Agrégation SQL de tous les paiements encore actifs pour cet abonnement
+      const agg = await tx.payment.aggregate({
+        where: { subscription_id: payment.subscription_id, deleted_at: null },
+        _sum: { amount: true },
+      });
+
+      const newAmountPaid = agg._sum.amount || 0;
+      const newStatus = computePaymentStatus(payment.subscription.agreed_price, newAmountPaid);
+
+      return tx.subscription.update({
+        where: { id: payment.subscription_id },
+        data: {
+          amount_paid: newAmountPaid,
+          payment_status: newStatus,
+        },
+      });
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'PAYMENT',
+      entityId: paymentId,
+      action: 'SOFT_DELETED',
+      details: { subscription_id: payment.subscription_id, amount: payment.amount },
+    });
+
+    res.json({
+      message: "Paiement annulé et solde de l'abonnement recalculé.",
+      subscription: updatedSub,
+    });
+  } catch (error) {
+    console.error('[DELETE /subscriptions/payments/:paymentId] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de l'annulation du paiement." });
+  }
+});
+
+// ============================================================================
+// 2. LISTE & CRÉATION D'ABONNEMENTS / COMMANDES DIRECTES
+// ============================================================================
+
+/**
+ * GET /api/subscriptions
+ * Liste les abonnements de l'utilisateur avec filtres optionnels :
+ *   - ?clientId=...
+ *   - ?serviceId=...
+ *   - ?status=ACTIVE|EXPIRED|SUSPENDED|CANCELLED
+ *   - ?paymentStatus=PAID|PARTIAL|PENDING
+ *   - ?unpaidOnly=true   (alimente directement la vue "À encaisser / Impayés")
+ *   - ?onlyDeleted=true  (corbeille)
+ */
 router.get('/', async (req, res) => {
   try {
-    const subscriptions = await prisma.subscriptions.findMany({
-      where: { client: { id_admin: req.admin.id } }, // CRUCIAL : Filtre via le client
+    // On met d'abord à jour les abonnements expirés dans la base
+    await syncExpiredSubscriptions(req.user.id);
+
+    const { clientId, serviceId, status, paymentStatus, unpaidOnly, onlyDeleted } = req.query;
+
+    const where = {
+      user_id: req.user.id,
+      deleted_at: onlyDeleted === 'true' ? { not: null } : null,
+      ...(clientId ? { client_id: clientId } : {}),
+      ...(serviceId ? { service_id: serviceId } : {}),
+      ...(status ? { status } : {}),
+      ...(paymentStatus ? { payment_status: paymentStatus } : {}),
+      ...(unpaidOnly === 'true' ? { payment_status: { in: ['PENDING', 'PARTIAL'] } } : {}),
+    };
+
+    const subscriptions = await prisma.subscription.findMany({
+      where,
       include: {
-        client: true, 
-        profile: { include: { account: true } }
+        client: { select: { id: true, name: true, whatsapp_number: true, note: true } },
+        service: { select: { id: true, name: true, type: true, color: true } },
+        plan: { select: { id: true, name: true } },
+        profile: {
+          select: {
+            id: true,
+            name: true,
+            pin_code: true,
+            account: {
+              // On n'expose jamais les colonnes *_encrypted dans une simple liste
+              select: { id: true, label: true, email: true, status: true },
+            },
+          },
+        },
+        payments: {
+          where: { deleted_at: null },
+          orderBy: { paid_at: 'desc' },
+        },
       },
-      orderBy: { end_date_subs: 'asc' }
+      orderBy: [{ status: 'asc' }, { end_date: 'asc' }],
     });
 
-    const formattedSubscriptions = subscriptions.map(sub => ({
-      ...sub,
-      Clients: sub.client,
-      Profiles: { ...sub.profile, Accounts: sub.profile?.account }
-    }));
-
-    res.json(formattedSubscriptions);
+    res.json(subscriptions);
   } catch (error) {
-    res.status(500).json({ error: "Erreur récupération abonnements" });
+    console.error('[GET /subscriptions] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la récupération des abonnements." });
   }
 });
 
+/**
+ * POST /api/subscriptions
+ * Crée un nouvel abonnement (ACCOUNT_BASED) ou une commande directe (DIRECT).
+ * Enregistre aussi le 1er paiement client dans Payment si initial_payment > 0.
+ */
 router.post('/', async (req, res) => {
   try {
-    const { id_clt, id_profil, duration_months_subs, agreed_price_subs, amount_paid_subs, start_date_subs } = req.body;
+    const {
+      client_id,
+      service_id,
+      plan_id,
+      profile_id,
+      duration_value,
+      duration_unit,
+      agreed_price,
+      unit_cost,
+      start_date,
+      initial_payment = 0,
+      payment_method = 'MTN_MOMO',
+      payment_reference,
+      notes,
+      metadata,
+    } = req.body;
 
-    const startDate = start_date_subs ? new Date(start_date_subs) : new Date();
-    const endDate = new Date(startDate);
-    endDate.setMonth(endDate.getMonth() + parseInt(duration_months_subs));
+    if (!client_id || !service_id) {
+      return res.status(400).json({ error: "Le client et le service sont obligatoires." });
+    }
 
-    let payment_status = 'PENDING';
-    const reste_a_payer = parseFloat(agreed_price_subs) - parseFloat(amount_paid_subs);
-    if (reste_a_payer <= 0) payment_status = 'PAID';
-    else if (parseFloat(amount_paid_subs) > 0) payment_status = 'PARTIAL';
+    // Vérification anti-IDOR sur le client et le service
+    const [client, service] = await Promise.all([
+      prisma.client.findFirst({
+        where: { id: client_id, user_id: req.user.id, deleted_at: null },
+      }),
+      prisma.service.findFirst({
+        where: { id: service_id, user_id: req.user.id, deleted_at: null },
+      }),
+    ]);
 
-    const newSub = await prisma.subscriptions.create({
-      data: {
-        id_clt, id_profil, duration_months_subs: parseInt(duration_months_subs),
-        agreed_price_subs: parseFloat(agreed_price_subs), amount_paid_subs: parseFloat(amount_paid_subs),
-        payment_status_subs: payment_status, start_date_subs: startDate, end_date_subs: endDate, status_subs: 'ACTIVE'
+    if (!client) return res.status(404).json({ error: "Client introuvable." });
+    if (!service) return res.status(404).json({ error: "Service introuvable." });
+
+    // Si un plan tarifaire est choisi, on le charge pour pré-remplir les champs manquants
+    let plan = null;
+    if (plan_id) {
+      plan = await prisma.servicePlan.findFirst({
+        where: { id: plan_id, service_id: service.id, deleted_at: null },
+      });
+    }
+
+    // Règle métier : profile_id est obligatoire pour ACCOUNT_BASED, null pour DIRECT
+    let resolvedProfileId = null;
+    if (service.type === 'ACCOUNT_BASED') {
+      if (!profile_id) {
+        return res.status(400).json({
+          error: `Le service "${service.name}" nécessite de choisir un écran (profil).`,
+        });
       }
+      // Vérifie que le profil appartient bien à l'utilisateur et au même service
+      const profile = await prisma.profile.findFirst({
+        where: {
+          id: profile_id,
+          deleted_at: null,
+          account: { user_id: req.user.id, service_id: service.id, deleted_at: null },
+        },
+      });
+      if (!profile) {
+        return res.status(404).json({ error: "Profil introuvable pour ce service." });
+      }
+      resolvedProfileId = profile.id;
+    }
+
+    // Résolution des durées, prix et coûts (priorité aux valeurs saisies, sinon le plan)
+    const finalDurationValue = parseInt(duration_value ?? plan?.duration_value ?? 1, 10);
+    const finalDurationUnit =
+      (duration_unit || plan?.duration_unit) === 'DAYS' ? 'DAYS' : 'MONTHS';
+    const finalAgreedPrice = parseInt(agreed_price ?? plan?.default_price ?? 0, 10);
+    const finalUnitCost =
+      unit_cost !== undefined && unit_cost !== '' && unit_cost !== null
+        ? parseInt(unit_cost, 10)
+        : plan?.default_cost ?? null;
+
+    const finalInitialPayment = Math.max(0, parseInt(initial_payment || 0, 10));
+    const finalMethod = VALID_PAYMENT_METHODS.includes(payment_method)
+      ? payment_method
+      : 'MTN_MOMO';
+
+    const startDateObj = start_date ? new Date(start_date) : new Date();
+    const endDateObj = calculateEndDate(startDateObj, finalDurationValue, finalDurationUnit);
+    const paymentStatus = computePaymentStatus(finalAgreedPrice, finalInitialPayment);
+
+    // Détermine si l'abonnement créé est déjà expiré (ex: saisie rétroactive d'un ancien mois)
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const initialStatus = endDateObj < startOfToday ? 'EXPIRED' : 'ACTIVE';
+
+    // Transaction atomique : création de l'abonnement + 1er paiement si > 0
+    const createdSub = await prisma.$transaction(async (tx) => {
+      const sub = await tx.subscription.create({
+        data: {
+          user_id: req.user.id,
+          client_id: client.id,
+          service_id: service.id,
+          plan_id: plan?.id || null,
+          profile_id: resolvedProfileId,
+          duration_value: finalDurationValue,
+          duration_unit: finalDurationUnit,
+          agreed_price: finalAgreedPrice,
+          amount_paid: finalInitialPayment,
+          unit_cost: finalUnitCost,
+          start_date: startDateObj,
+          end_date: endDateObj,
+          status: initialStatus,
+          payment_status: paymentStatus,
+          notes: notes || null,
+          metadata: metadata || undefined,
+        },
+        include: {
+          client: true,
+          service: true,
+          profile: { include: { account: { select: { id: true, email: true, label: true } } } },
+        },
+      });
+
+      if (finalInitialPayment > 0) {
+        await tx.payment.create({
+          data: {
+            user_id: req.user.id,
+            subscription_id: sub.id,
+            amount: finalInitialPayment,
+            method: finalMethod,
+            reference: payment_reference || null,
+            paid_at: startDateObj,
+            note: 'Paiement initial',
+          },
+        });
+      }
+
+      return sub;
     });
-    res.status(201).json(newSub);
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'SUBSCRIPTION',
+      entityId: createdSub.id,
+      action: 'CREATED',
+      details: {
+        client: client.name,
+        service: service.name,
+        agreed_price: finalAgreedPrice,
+        initial_payment: finalInitialPayment,
+      },
+    });
+
+    res.status(201).json(createdSub);
   } catch (error) {
-    res.status(500).json({ error: "Erreur attribution abonnement" });
+    console.error('[POST /subscriptions] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la création de l'abonnement." });
   }
 });
 
-router.put('/:id/payment', async (req, res) => {
+// ============================================================================
+// 3. ENCAISSEMENT, RENOUVELLEMENT 1-CLIC & LIVRAISON WHATSAPP 1-CLIC
+// ============================================================================
+
+/**
+ * POST /api/subscriptions/:id/payments
+ * Enregistre un versement client (partiel ou solde) dans Payment et met à jour
+ * amount_paid + payment_status en transaction atomique.
+ */
+router.post('/:id/payments', async (req, res) => {
   try {
-    const { added_amount } = req.body;
-    const subId = req.params.id;
-    
-    const sub = await prisma.subscriptions.findUnique({ where: { id_subs: subId } });
-    if (!sub) return res.status(404).json({ error: "Abonnement introuvable" });
+    const { id } = req.params;
+    const { amount, method = 'MTN_MOMO', reference, paid_at, note } = req.body;
 
-    const totalPaid = parseFloat(sub.amount_paid_subs) + parseFloat(added_amount);
-    let newStatus = 'PENDING';
-    const reste_a_payer = parseFloat(sub.agreed_price_subs) - totalPaid;
-    if (reste_a_payer <= 0) newStatus = 'PAID';
-    else if (totalPaid > 0) newStatus = 'PARTIAL';
+    const parsedAmount = parseInt(amount, 10);
+    if (!parsedAmount || parsedAmount <= 0) {
+      return res.status(400).json({ error: "Le montant encaissé doit être supérieur à 0." });
+    }
 
-    const updatedSub = await prisma.subscriptions.update({
-      where: { id_subs: subId },
-      data: { amount_paid_subs: totalPaid, payment_status_subs: newStatus }
+    const existingSub = await prisma.subscription.findFirst({
+      where: { id, user_id: req.user.id, deleted_at: null },
+      include: { client: true },
     });
-    res.json(updatedSub);
+
+    if (!existingSub) {
+      return res.status(404).json({ error: "Abonnement introuvable." });
+    }
+
+    const finalMethod = VALID_PAYMENT_METHODS.includes(method) ? method : 'MTN_MOMO';
+
+    const result = await prisma.$transaction(async (tx) => {
+      const payment = await tx.payment.create({
+        data: {
+          user_id: req.user.id,
+          subscription_id: id,
+          amount: parsedAmount,
+          method: finalMethod,
+          reference: reference || null,
+          paid_at: paid_at ? new Date(paid_at) : new Date(),
+          note: note || null,
+        },
+      });
+
+      // Recalcul exact à partir de la somme réelle de tous les paiements actifs
+      const agg = await tx.payment.aggregate({
+        where: { subscription_id: id, deleted_at: null },
+        _sum: { amount: true },
+      });
+
+      const totalPaid = agg._sum.amount || 0;
+      const newStatus = computePaymentStatus(existingSub.agreed_price, totalPaid);
+
+      const updatedSub = await tx.subscription.update({
+        where: { id },
+        data: {
+          amount_paid: totalPaid,
+          payment_status: newStatus,
+        },
+      });
+
+      return { payment, subscription: updatedSub };
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'PAYMENT',
+      entityId: result.payment.id,
+      action: 'RECEIVED',
+      details: {
+        client: existingSub.client.name,
+        amount: parsedAmount,
+        method: finalMethod,
+        new_status: result.subscription.payment_status,
+      },
+    });
+
+    res.status(201).json(result);
   } catch (error) {
-    res.status(500).json({ error: "Erreur paiement" });
+    console.error('[POST /subscriptions/:id/payments] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de l'enregistrement du paiement." });
   }
 });
 
+/**
+ * POST /api/subscriptions/:id/renew
+ * Renouvellement en 1 clic : crée une nouvelle période chaînée à l'ancienne
+ * (renewed_from_id) pour conserver l'historique complet et la LTV du client.
+ */
+router.post('/:id/renew', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      duration_value,
+      duration_unit,
+      agreed_price,
+      unit_cost,
+      profile_id,
+      initial_payment,
+      payment_method = 'MTN_MOMO',
+      payment_reference,
+    } = req.body;
+
+    const oldSub = await prisma.subscription.findFirst({
+      where: { id, user_id: req.user.id, deleted_at: null },
+      include: { client: true, service: true },
+    });
+
+    if (!oldSub) {
+      return res.status(404).json({ error: "Abonnement d'origine introuvable." });
+    }
+
+    const finalDurationValue = parseInt(duration_value ?? oldSub.duration_value, 10);
+    const finalDurationUnit =
+      (duration_unit || oldSub.duration_unit) === 'DAYS' ? 'DAYS' : 'MONTHS';
+    const finalPrice = parseInt(agreed_price ?? oldSub.agreed_price, 10);
+    const finalUnitCost =
+      unit_cost !== undefined ? (unit_cost === null ? null : parseInt(unit_cost, 10)) : oldSub.unit_cost;
+
+    // Si l'ancien abonnement n'est pas encore fini, la nouvelle période démarre à sa date de fin
+    // Sinon elle démarre aujourd'hui
+    const now = new Date();
+    const startDate = new Date(oldSub.end_date) > now ? new Date(oldSub.end_date) : now;
+    const endDate = calculateEndDate(startDate, finalDurationValue, finalDurationUnit);
+
+    // Par défaut en renouvellement 1-clic, si initial_payment n'est pas envoyé, on le met à 0 (PENDING)
+    const paidNow = Math.max(0, parseInt(initial_payment ?? 0, 10));
+    const paymentStatus = computePaymentStatus(finalPrice, paidNow);
+    const finalMethod = VALID_PAYMENT_METHODS.includes(payment_method) ? payment_method : 'MTN_MOMO';
+
+    const renewedSub = await prisma.$transaction(async (tx) => {
+      const created = await tx.subscription.create({
+        data: {
+          user_id: req.user.id,
+          client_id: oldSub.client_id,
+          service_id: oldSub.service_id,
+          plan_id: oldSub.plan_id,
+          profile_id:
+            oldSub.service.type === 'ACCOUNT_BASED'
+              ? profile_id || oldSub.profile_id
+              : null,
+          renewed_from_id: oldSub.id, // Chaînage officiel de l'historique
+          duration_value: finalDurationValue,
+          duration_unit: finalDurationUnit,
+          agreed_price: finalPrice,
+          amount_paid: paidNow,
+          unit_cost: finalUnitCost,
+          start_date: startDate,
+          end_date: endDate,
+          status: 'ACTIVE',
+          payment_status: paymentStatus,
+        },
+        include: { client: true, service: true, profile: true },
+      });
+
+      if (paidNow > 0) {
+        await tx.payment.create({
+          data: {
+            user_id: req.user.id,
+            subscription_id: created.id,
+            amount: paidNow,
+            method: finalMethod,
+            reference: payment_reference || null,
+            paid_at: now,
+            note: 'Paiement au renouvellement',
+          },
+        });
+      }
+
+      return created;
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'SUBSCRIPTION',
+      entityId: renewedSub.id,
+      action: 'RENEWED',
+      details: {
+        client: oldSub.client.name,
+        service: oldSub.service.name,
+        renewed_from_id: oldSub.id,
+        end_date: endDate,
+      },
+    });
+
+    res.status(201).json(renewedSub);
+  } catch (error) {
+    console.error('[POST /subscriptions/:id/renew] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors du renouvellement de l'abonnement." });
+  }
+});
+
+/**
+ * POST /api/subscriptions/:id/deliver
+ * Livraison d'accès WhatsApp en 1 clic :
+ * - Déchiffre les identifiants du compte associé (si ACCOUNT_BASED)
+ * - Remplit automatiquement le modèle WhatsApp 'DELIVERY' par défaut de l'utilisateur
+ * - Horodate delivered_at en base + journalise l'action
+ * - Renvoie le message prêt à l'emploi + l'URL wa.me complète
+ */
+router.post('/:id/deliver', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { template_id } = req.body || {};
+
+    const sub = await prisma.subscription.findFirst({
+      where: { id, user_id: req.user.id, deleted_at: null },
+      include: {
+        client: true,
+        service: true,
+        profile: { include: { account: true } },
+      },
+    });
+
+    if (!sub) {
+      return res.status(404).json({ error: "Abonnement introuvable." });
+    }
+
+    // Récupération du modèle WhatsApp demandé, sinon le modèle DELIVERY par défaut
+    const template = template_id
+      ? await prisma.messageTemplate.findFirst({
+          where: { id: template_id, user_id: req.user.id },
+        })
+      : await prisma.messageTemplate.findFirst({
+          where: { user_id: req.user.id, type: 'DELIVERY' },
+          orderBy: { is_default: 'desc' },
+        });
+
+    const account = sub.profile?.account;
+    const decryptedPassword = account ? decrypt(account.password_encrypted) : '';
+    const remaining = Math.max(0, sub.agreed_price - sub.amount_paid);
+    const formattedEndDate = new Date(sub.end_date).toLocaleDateString('fr-FR');
+
+    // Texte de secours si l'utilisateur a supprimé tous ses modèles DELIVERY
+    let message =
+      template?.content ||
+      (sub.service.type === 'ACCOUNT_BASED'
+        ? `Bonjour {client},\n\nVoici vos accès {service} :\nEmail : {email}\nMot de passe : {password}\nÉcran : {profile}\nPIN : {pin}\nValide jusqu'au : {end_date}`
+        : `Bonjour {client},\n\nVotre service {service} a bien été activé (valide jusqu'au {end_date}). Merci pour votre confiance.`);
+
+    // Remplacement de toutes les variables dynamiques
+    const replacements = {
+      '{client}': sub.client.name,
+      '{service}': sub.service.name,
+      '{email}': account?.email || '-',
+      '{password}': decryptedPassword || '-',
+      '{profile}': sub.profile?.name || '-',
+      '{pin}': sub.profile?.pin_code || 'Aucun',
+      '{end_date}': formattedEndDate,
+      '{remaining}': remaining.toLocaleString('fr-FR'),
+    };
+
+    for (const [token, value] of Object.entries(replacements)) {
+      message = message.replaceAll(token, value);
+    }
+
+    // Horodatage de la livraison en base
+    const deliveredAt = new Date();
+    await prisma.subscription.update({
+      where: { id },
+      data: { delivered_at: deliveredAt },
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'SUBSCRIPTION',
+      entityId: id,
+      action: 'DELIVERED',
+      details: { client: sub.client.name, service: sub.service.name },
+    });
+
+    // Nettoyage du numéro pour construire le lien direct WhatsApp (wa.me)
+    const cleanPhone = sub.client.whatsapp_number.replace(/\D/g, '');
+    const whatsappUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
+
+    res.json({
+      delivered_at: deliveredAt,
+      message,
+      whatsapp_url: whatsappUrl,
+    });
+  } catch (error) {
+    console.error('[POST /subscriptions/:id/deliver] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la préparation de la livraison WhatsApp." });
+  }
+});
+
+// ============================================================================
+// 4. MODIFICATION, CORBEILLE & RESTAURATION
+// ============================================================================
+
+/**
+ * PUT /api/subscriptions/:id
+ * Met à jour les paramètres d'un abonnement (durée, dates, prix, profil, statut).
+ * Note : amount_paid n'est pas modifié ici directement, il passe par /payments.
+ */
 router.put('/:id', async (req, res) => {
   try {
-    const { duration_months_subs, agreed_price_subs, amount_paid_subs, start_date_subs } = req.body;
-    const startDate = new Date(start_date_subs);
-    const endDate = new Date(startDate);
-    endDate.setMonth(endDate.getMonth() + parseInt(duration_months_subs));
+    const { id } = req.params;
+    const {
+      profile_id,
+      duration_value,
+      duration_unit,
+      agreed_price,
+      unit_cost,
+      start_date,
+      status,
+      notes,
+    } = req.body;
 
-    let payment_status = 'PENDING';
-    const reste_a_payer = parseFloat(agreed_price_subs) - parseFloat(amount_paid_subs);
-    if (reste_a_payer <= 0) payment_status = 'PAID';
-    else if (parseFloat(amount_paid_subs) > 0) payment_status = 'PARTIAL';
-
-    const updatedSub = await prisma.subscriptions.update({
-      where: { id_subs: req.params.id },
-      data: {
-        duration_months_subs: parseInt(duration_months_subs), agreed_price_subs: parseFloat(agreed_price_subs),
-        amount_paid_subs: parseFloat(amount_paid_subs), payment_status_subs: payment_status,
-        start_date_subs: startDate, end_date_subs: endDate
-      }
+    const existing = await prisma.subscription.findFirst({
+      where: { id, user_id: req.user.id, deleted_at: null },
+      include: { service: true },
     });
-    res.json(updatedSub);
+
+    if (!existing) {
+      return res.status(404).json({ error: "Abonnement introuvable." });
+    }
+
+    const newDurationValue =
+      duration_value !== undefined ? parseInt(duration_value, 10) : existing.duration_value;
+    const newDurationUnit = duration_unit
+      ? duration_unit === 'DAYS'
+        ? 'DAYS'
+        : 'MONTHS'
+      : existing.duration_unit;
+    const newStartDate = start_date ? new Date(start_date) : existing.start_date;
+    const newEndDate = calculateEndDate(newStartDate, newDurationValue, newDurationUnit);
+    const newPrice = agreed_price !== undefined ? parseInt(agreed_price, 10) : existing.agreed_price;
+
+    // Recalcul automatique du statut de paiement si le prix négocié a changé
+    const newPaymentStatus = computePaymentStatus(newPrice, existing.amount_paid);
+
+    const updated = await prisma.subscription.update({
+      where: { id },
+      data: {
+        profile_id:
+          existing.service.type === 'ACCOUNT_BASED' && profile_id !== undefined
+            ? profile_id
+            : existing.profile_id,
+        duration_value: newDurationValue,
+        duration_unit: newDurationUnit,
+        agreed_price: newPrice,
+        unit_cost:
+          unit_cost !== undefined
+            ? unit_cost === null || unit_cost === ''
+              ? null
+              : parseInt(unit_cost, 10)
+            : existing.unit_cost,
+        start_date: newStartDate,
+        end_date: newEndDate,
+        status: status || existing.status,
+        payment_status: newPaymentStatus,
+        notes: notes !== undefined ? notes : existing.notes,
+      },
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'SUBSCRIPTION',
+      entityId: id,
+      action: 'UPDATED',
+      details: { agreed_price: newPrice, status: updated.status },
+    });
+
+    res.json(updated);
   } catch (error) {
-    res.status(500).json({ error: "Erreur modification" });
+    console.error('[PUT /subscriptions/:id] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la modification de l'abonnement." });
   }
 });
 
+/**
+ * DELETE /api/subscriptions/:id
+ * Soft Delete (corbeille).
+ */
 router.delete('/:id', async (req, res) => {
   try {
-    await prisma.subscriptions.delete({ where: { id_subs: req.params.id } });
-    res.json({ message: "Abonnement supprimé" });
+    const { id } = req.params;
+
+    const existing = await prisma.subscription.findFirst({
+      where: { id, user_id: req.user.id, deleted_at: null },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ error: "Abonnement introuvable." });
+    }
+
+    await prisma.subscription.update({
+      where: { id },
+      data: { deleted_at: new Date(), status: 'CANCELLED' },
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'SUBSCRIPTION',
+      entityId: id,
+      action: 'SOFT_DELETED',
+    });
+
+    res.json({ message: "Abonnement déplacé dans la corbeille." });
   } catch (error) {
-    res.status(500).json({ error: "Erreur suppression abonnement" });
+    console.error('[DELETE /subscriptions/:id] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la suppression de l'abonnement." });
+  }
+});
+
+/**
+ * POST /api/subscriptions/:id/restore
+ * Restaure un abonnement depuis la corbeille.
+ */
+router.post('/:id/restore', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const existing = await prisma.subscription.findFirst({
+      where: { id, user_id: req.user.id, deleted_at: { not: null } },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ error: "Abonnement introuvable dans la corbeille." });
+    }
+
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const restoredStatus = new Date(existing.end_date) >= startOfToday ? 'ACTIVE' : 'EXPIRED';
+
+    const restored = await prisma.subscription.update({
+      where: { id },
+      data: { deleted_at: null, status: restoredStatus },
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'SUBSCRIPTION',
+      entityId: id,
+      action: 'RESTORED',
+    });
+
+    res.json(restored);
+  } catch (error) {
+    console.error('[POST /subscriptions/:id/restore] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la restauration de l'abonnement." });
   }
 });
 

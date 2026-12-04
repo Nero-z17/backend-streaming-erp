@@ -1,225 +1,254 @@
+// ============================================================================
+// backend/routes/telegramAlerts.js
+// Rôle : Alertes automatiques Telegram V2 (déclenchées par cron externe avec
+//        CRON_SECRET).
+// Améliorations V2 :
+//   - Multi-utilisateurs (ignore les comptes DEMO)
+//   - Anti-spam : n'alerte sur les expirés que depuis < 7 jours
+//   - Nouvelle section : Impayés en cours (PENDING / PARTIAL)
+//   - Comptes fournisseurs : uniquement ACTIVE (jamais PAUSED ni corbeille)
+//     et aucun numéro de carte complet envoyé sur Telegram
+// ============================================================================
+
 import express from 'express';
 import prisma from '../db.js';
-import cors from 'cors';
-
-import pg from 'pg';
-import { PrismaPg } from '@prisma/adapter-pg';
-import { PrismaClient } from '@prisma/client';
+import { decrypt } from '../utils/crypto.js';
 
 const router = express.Router();
 
-router.get('/subscriptions', async (req, res) => {
-  const { secret } = req.query;
-  
+/**
+ * Vérifie que l'appel provient bien de ton cron autorisé (query ?secret=... ou header x-cron-secret).
+ */
+function checkCronSecret(req, res) {
+  const secret = req.query.secret || req.headers['x-cron-secret'];
   if (!secret || secret !== process.env.CRON_SECRET) {
-    return res.status(401).json({ erreur: "Accès refusé : secret manquant ou incorrect." });
+    res.status(401).json({ error: "Accès refusé : CRON_SECRET manquant ou incorrect." });
+    return false;
   }
+  return true;
+}
 
-  try {
-    const debutAujourdhui = new Date();
-    debutAujourdhui.setHours(0, 0, 0, 0);
+/**
+ * Découpe automatiquement un long texte en morceaux de <= 3800 caractères
+ * et envoie chaque bloc à Telegram (avec fallback texte brut si Markdown échoue).
+ */
+async function sendTelegramChunks(botToken, chatId, blocks) {
+  const chunks = [];
+  let current = '';
 
-    const dateLimite = new Date();
-    dateLimite.setDate(dateLimite.getDate() + 7);
-    const finJourneeLimite = new Date(dateLimite.setHours(23, 59, 59, 999));
+  for (const block of blocks) {
+    if (current.length + block.length > 3800) {
+      chunks.push(current);
+      current = `*(Suite...)*\n\n${block}`;
+    } else {
+      current += block;
+    }
+  }
+  if (current) chunks.push(current);
 
-    const expirations = await prisma.subscriptions.findMany({
-      where: { end_date_subs: { gte: debutAujourdhui, lte: finJourneeLimite } },
-      include: { client: true, profile: { include: { account: true } } }
+  const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
+
+  for (const text of chunks) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        parse_mode: 'Markdown',
+        disable_web_page_preview: true,
+      }),
     });
 
-    const nonRenouveles = await prisma.subscriptions.findMany({
-      where: { end_date_subs: { lt: debutAujourdhui }, status_subs: "ACTIVE" },
-      include: { client: true, profile: { include: { account: true } } }
-    });
-
-    if (expirations.length === 0 && nonRenouveles.length === 0) {
-      return res.json({ message: "Aucun abonnement à signaler." });
-    }
-
-    // --- NOUVEAU SYSTÈME DE DÉCOUPAGE INTELLIGENT ---
-    let messagesToSend = [];
-    let currentChunk = `🔥 *Nero-Erp - Alerte Abonnements* 🔥\n\n`;
-
-    // Fonction qui ajoute un bloc de texte sans jamais le couper en deux
-    const addToChunk = (textBlock) => {
-      // Si le bloc actuel + le nouveau texte dépassent 3900 caractères
-      if (currentChunk.length + textBlock.length > 3900) {
-        messagesToSend.push(currentChunk); // On sauvegarde le message actuel
-        currentChunk = `*(Suite de l'alerte...)*\n\n` + textBlock; // On en commence un nouveau
-      } else {
-        currentChunk += textBlock;
-      }
-    };
-
-    if (expirations.length > 0) {
-      addToChunk(`⏳ *Abonnements à relancer (< 7 jours) :*\n\n`);
-      expirations.forEach((sub, index) => {
-        const nomClient = sub.client.name_clt;
-        const nomPlateforme = sub.profile.account.platform_acct;
-        const emailCompte = sub.profile.account.email_acct;
-        const nomProfil = sub.profile.name_profil;
-        const dateFin = new Date(sub.end_date_subs).toLocaleDateString('fr-FR');
-        
-        const cleanNumber = sub.client.whatsapp_number_clt.replace(/\D/g, '');
-        const messageWhatsApp = `Bonjour ${nomClient} 👋,\n\nNous vous informons que votre abonnement ${nomPlateforme} arrive à expiration le *${dateFin}*.\n\nAfin de continuer à profiter de nos services de streaming, nous vous invitons à procéder à son renouvellement dans les plus brefs délais.\n\nCordialement.`;
-        const lienWhatsApp = `https://wa.me/${cleanNumber}?text=${encodeURIComponent(messageWhatsApp)}`;
-
-        // On construit le bloc du client, puis on l'ajoute proprement
-        let block = `${index + 1}️⃣ *${nomClient}*\n`;
-        block += `📺 Plateforme : _${nomPlateforme}_\n`;
-        block += `📧 Email : ${emailCompte}\n`;
-        block += `👤 Profil : ${nomProfil}\n`;
-        block += `📅 Expiration : ${dateFin}\n`;
-        block += `💬 Relancer : [Message WhatsApp](${lienWhatsApp})\n\n`;
-        
-        addToChunk(block);
-      });
-    }
-
-    if (nonRenouveles.length > 0) {
-      addToChunk(`❌ *NON RENOUVELÉS (Terminés) :*\n\n`);
-      nonRenouveles.forEach((sub, index) => {
-        const nomClient = sub.client.name_clt;
-        const nomPlateforme = sub.profile.account.platform_acct;
-        const emailCompte = sub.profile.account.email_acct;
-        const nomProfil = sub.profile.name_profil;
-        const dateFin = new Date(sub.end_date_subs).toLocaleDateString('fr-FR');
-        const cleanNumber = sub.client.whatsapp_number_clt.replace(/\D/g, '');
-        const waUrl = `https://wa.me/${cleanNumber}`;
-
-        let block = `🔴 *${nomClient}*\n`;
-        block += `📺 Plateforme : _${nomPlateforme}_\n`;
-        block += `📧 Email : ${emailCompte}\n`;
-        block += `👤 Profil : ${nomProfil}\n`;
-        block += `📅 Expiré depuis le : *${dateFin}*\n`;
-        block += `💬 Message : [Message WhatsApp](${waUrl})\n\n`;
-        
-        addToChunk(block);
-      });
-    }
-
-    addToChunk(`⚡ _Ouvre ton Nero-Erp pour la gestion complète._`);
-    
-    // On n'oublie pas d'ajouter le dernier morceau !
-    messagesToSend.push(currentChunk);
-
-    const token = process.env.TELEGRAM_BOT_TOKEN;
-    const chatId = process.env.TELEGRAM_CHAT_ID;
-    const url = `https://api.telegram.org/bot${token}/sendMessage`;
-
-    // Boucle d'envoi Telegram
-    for (const msg of messagesToSend) {
-      const response = await fetch(url, {
+    if (!res.ok) {
+      // Fallback sans Markdown si un nom de client contient un caractère spécial (_, *, [)
+      await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: chatId,
-          text: msg,
-          parse_mode: 'Markdown',
-          disable_web_page_preview: true
-        })
+          text,
+          disable_web_page_preview: true,
+        }),
       });
-
-      const data = await response.json();
-      
-      if (!response.ok) {
-        console.error("❌ Erreur API Telegram :", data);
-        const isMarkdownError = data.description && (data.description.includes("parse") || data.description.includes("can't find end") || data.description.includes("character"));
-        
-        // Ultime sécurité
-        if (isMarkdownError) {
-          await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chat_id: chatId, text: msg, disable_web_page_preview: true })
-          });
-        }
-      }
     }
-
-    return res.json({ success: true, message: `Alerte envoyée (À relancer: ${expirations.length}, Expirés: ${nonRenouveles.length}) !` });
-
-  } catch (error) {
-    console.error("Erreur lors de l'envoi Telegram :", error);
-    return res.status(500).json({ erreur: "Problème interne du serveur" });
   }
-});
+}
 
-
-
-
-router.get('/accounts', async (req, res) => {
-  const { secret } = req.query;
-  if (!secret || secret !== process.env.CRON_SECRET) {
-    return res.status(401).json({ erreur: "Accès refusé." });
-  }
+/**
+ * GET /api/alertes-telegram/daily
+ * Route unique (remplace /subscriptions et /accounts) qui envoie le rapport
+ * complet du jour : expirations à venir, expirés récents (< 7j), impayés,
+ * et comptes fournisseurs ACTIFS à renouveler.
+ */
+router.get('/daily', async (req, res) => {
+  if (!checkCronSecret(req, res)) return;
 
   try {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    const dateLimite = new Date();
-    dateLimite.setDate(dateLimite.getDate() + 7);
-    
-    // 1. On récupère TOUS les comptes
-    const tousLesComptes = await prisma.accounts.findMany();
 
-    // 2. NOUVEAU : On attache la VRAIE date de renouvellement dynamique à chaque compte
-    const comptesAvecRenouvellement = tousLesComptes.map(acc => {
-      const start = new Date(acc.start_date_acct);
-      let nextRenewal = new Date(today.getFullYear(), today.getMonth(), start.getDate());
-      
-      if (nextRenewal < today) {
-        nextRenewal.setMonth(nextRenewal.getMonth() + 1);
+    const sevenDaysAgo = new Date(today);
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+
+    // On récupère tous les vrais utilisateurs (jamais les comptes DEMO)
+    const users = await prisma.user.findMany({
+      where: { role: { not: 'DEMO' } },
+    });
+
+    const summary = [];
+
+    for (const user of users) {
+      // Résolution du bot Telegram : priorité aux paramètres de l'utilisateur, sinon .env (OWNER)
+      const botToken = user.telegram_bot_token_encrypted
+        ? decrypt(user.telegram_bot_token_encrypted)
+        : user.role === 'OWNER'
+          ? process.env.TELEGRAM_BOT_TOKEN
+          : null;
+      const chatId =
+        user.telegram_chat_id || (user.role === 'OWNER' ? process.env.TELEGRAM_CHAT_ID : null);
+
+      if (!botToken || !chatId) continue;
+
+      // Mise à jour des statuts expirés pour cet utilisateur
+      await prisma.subscription.updateMany({
+        where: {
+          user_id: user.id,
+          deleted_at: null,
+          status: 'ACTIVE',
+          end_date: { lt: today },
+        },
+        data: { status: 'EXPIRED' },
+      });
+
+      const limitDate = new Date(today);
+      limitDate.setDate(limitDate.getDate() + (user.alert_days_before || 3));
+      limitDate.setHours(23, 59, 59, 999);
+
+      const accountsLimit = new Date(today);
+      accountsLimit.setDate(accountsLimit.getDate() + 7);
+      accountsLimit.setHours(23, 59, 59, 999);
+
+      const [expiringSoon, recentlyExpired, unpaidSubs, accountsToRenew] = await Promise.all([
+        // 1. Abonnements actifs qui expirent bientôt
+        prisma.subscription.findMany({
+          where: {
+            user_id: user.id,
+            deleted_at: null,
+            status: 'ACTIVE',
+            end_date: { gte: today, lte: limitDate },
+          },
+          include: { client: true, service: true, profile: { include: { account: true } } },
+          orderBy: { end_date: 'asc' },
+        }),
+        // 2. Expirés récents uniquement (< 7 jours) -> fini le spam infini de la V1 !
+        prisma.subscription.findMany({
+          where: {
+            user_id: user.id,
+            deleted_at: null,
+            status: 'EXPIRED',
+            end_date: { gte: sevenDaysAgo, lt: today },
+          },
+          include: { client: true, service: true },
+          orderBy: { end_date: 'desc' },
+        }),
+        // 3. Impayés en cours
+        prisma.subscription.findMany({
+          where: {
+            user_id: user.id,
+            deleted_at: null,
+            payment_status: { in: ['PENDING', 'PARTIAL'] },
+          },
+          include: { client: true, service: true },
+          orderBy: { start_date: 'asc' },
+        }),
+        // 4. Comptes fournisseurs ACTIFS à renouveler sous 7 jours
+        prisma.account.findMany({
+          where: {
+            user_id: user.id,
+            deleted_at: null,
+            status: 'ACTIVE',
+            next_renewal_date: { lte: accountsLimit },
+          },
+          include: { service: true },
+          orderBy: { next_renewal_date: 'asc' },
+        }),
+      ]);
+
+      // Si rien à signaler pour cet utilisateur, on n'envoie pas de message vide
+      if (
+        expiringSoon.length === 0 &&
+        recentlyExpired.length === 0 &&
+        unpaidSubs.length === 0 &&
+        accountsToRenew.length === 0
+      ) {
+        continue;
       }
-      return { ...acc, dynamicNextRenewal: nextRenewal };
-    });
 
-    // 3. On filtre en utilisant cette nouvelle date
-    const comptesARenouveler = comptesAvecRenouvellement.filter(acc => {
-      return acc.dynamicNextRenewal >= today && acc.dynamicNextRenewal <= dateLimite;
-    });
+      const blocks = [`*Nero Compta — Rapport du jour*\n\n`];
 
-    if (comptesARenouveler.length === 0) {
-      return res.json({ message: "Aucun compte fournisseur à renouveler." });
+      if (expiringSoon.length > 0) {
+        blocks.push(`*À relancer (sous ${user.alert_days_before} j) : ${expiringSoon.length}*\n`);
+        expiringSoon.forEach((sub, idx) => {
+          const dateFin = new Date(sub.end_date).toLocaleDateString('fr-FR');
+          const cleanPhone = sub.client.whatsapp_number.replace(/\D/g, '');
+          const waText = `Bonjour ${sub.client.name}, votre abonnement ${sub.service.name} expire le ${dateFin}. Souhaitez-vous le renouveler ?`;
+          const waLink = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(waText)}`;
+          blocks.push(
+            `${idx + 1}. *${sub.client.name}* — ${sub.service.name} (fin: ${dateFin})\n   [Relancer sur WhatsApp](${waLink})\n`
+          );
+        });
+        blocks.push('\n');
+      }
+
+      if (recentlyExpired.length > 0) {
+        blocks.push(`*Expirés récemment (< 7 j) : ${recentlyExpired.length}*\n`);
+        recentlyExpired.forEach((sub, idx) => {
+          const dateFin = new Date(sub.end_date).toLocaleDateString('fr-FR');
+          blocks.push(`${idx + 1}. ${sub.client.name} — ${sub.service.name} (expiré le ${dateFin})\n`);
+        });
+        blocks.push('\n');
+      }
+
+      if (unpaidSubs.length > 0) {
+        const totalDue = unpaidSubs.reduce(
+          (sum, s) => sum + Math.max(0, s.agreed_price - s.amount_paid),
+          0
+        );
+        blocks.push(`*Impayés à recouvrer : ${totalDue.toLocaleString('fr-FR')} ${user.currency}*\n`);
+        unpaidSubs.slice(0, 10).forEach((sub, idx) => {
+          const reste = Math.max(0, sub.agreed_price - sub.amount_paid);
+          blocks.push(
+            `${idx + 1}. ${sub.client.name} — ${sub.service.name} : reste *${reste.toLocaleString('fr-FR')} ${user.currency}*\n`
+          );
+        });
+        blocks.push('\n');
+      }
+
+      if (accountsToRenew.length > 0) {
+        blocks.push(`*Comptes fournisseurs à renouveler (< 7 j) : ${accountsToRenew.length}*\n`);
+        accountsToRenew.forEach((acc, idx) => {
+          const dateRen = new Date(acc.next_renewal_date).toLocaleDateString('fr-FR');
+          blocks.push(
+            `${idx + 1}. *${acc.service.name}* (${acc.label || acc.email}) — ${acc.default_cost.toLocaleString('fr-FR')} ${user.currency} le *${dateRen}*\n`
+          );
+        });
+      }
+
+      await sendTelegramChunks(botToken, chatId, blocks);
+      summary.push({
+        user: user.username,
+        expiringSoon: expiringSoon.length,
+        recentlyExpired: recentlyExpired.length,
+        unpaid: unpaidSubs.length,
+        accountsToRenew: accountsToRenew.length,
+      });
     }
 
-    let texteTelegram = `⚠️ *Nero-Erp - Renouvellement Comptes (< 7 jours)* ⚠️\n\n`;
-    texteTelegram += `Salut Nero, voici les comptes à repayer chez tes fournisseurs :\n\n`;
-    
-    comptesARenouveler.forEach((acc, index) => {
-      const plateforme = acc.platform_acct;
-      const email = acc.email_acct;
-      const visa = acc.visa_acct ? acc.visa_acct : "Non renseignée";
-      const prix = acc.purchase_price_acct;
-      
-      // 4. CORRECTION : On affiche la date dynamique pour le mois en cours !
-      const dateFin = acc.dynamicNextRenewal.toLocaleDateString('fr-FR');
-      
-      texteTelegram += `${index + 1}️⃣ *${plateforme}*\n`;
-      texteTelegram += `📧 Email : ${email}\n`;
-      texteTelegram += `💳 Carte Visa : \`${visa}\`\n`;
-      texteTelegram += `💰 Prix à payer : ${prix} FCFA\n`;
-      texteTelegram += `📅 Renouvellement : *${dateFin}*\n\n`;
-    });
-
-    texteTelegram += `⚡ _Vérifie tes cartes bancaires !_`;
-
-    const token = process.env.TELEGRAM_BOT_TOKEN;
-    const chatId = process.env.TELEGRAM_CHAT_ID;
-    const url = `https://api.telegram.org/bot${token}/sendMessage`;
-
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text: texteTelegram, parse_mode: 'Markdown' })
-    });
-
-    return res.json({ success: true, message: `Alerte comptes envoyée pour ${comptesARenouveler.length} compte(s) !` });
-
+    res.json({ success: true, sent: summary });
   } catch (error) {
-    console.error("Erreur Telegram Comptes :", error);
-    return res.status(500).json({ erreur: "Problème interne du serveur" });
+    console.error('[GET /alertes-telegram/daily] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de l'envoi des alertes Telegram." });
   }
 });
 

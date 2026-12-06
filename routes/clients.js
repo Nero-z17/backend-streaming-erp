@@ -11,11 +11,16 @@ import { logActivity } from '../utils/activityLogger.js';
 const router = express.Router();
 
 /**
- * Normalise un numéro WhatsApp en supprimant les espaces pour comparer proprement
- * (ex: "+237 690 11 22 33" -> "+237690112233").
+ * Nettoie et valide un numéro WhatsApp au format international (E.164).
+ * Exemple valide : "+237 690 11 22 33" -> "+237690112233"
+ * Refuse tout numéro sans indicatif pays (+) ou contenant des lettres / trop court.
  */
 function normalizePhone(phone) {
-  return String(phone || '').replace(/\s+/g, '').trim();
+  return String(phone || '').replace(/[\s\-().]/g, '').trim();
+}
+
+function isValidInternationalPhone(normalizedPhone) {
+  return /^\+[1-9]\d{7,14}$/.test(normalizedPhone);
 }
 
 /**
@@ -159,6 +164,12 @@ router.post('/', async (req, res) => {
 
     const normalizedPhone = normalizePhone(whatsapp_number);
 
+    if (!isValidInternationalPhone(normalizedPhone)) {
+      return res.status(400).json({
+        error: "Numéro WhatsApp invalide. Indiquez l'indicatif pays + le numéro (ex: +237 690 11 22 33).",
+      });
+    }
+
     // Anti-doublon parmi les clients actifs (ceux en corbeille ne bloquent pas)
     const existing = await prisma.client.findFirst({
       where: {
@@ -219,6 +230,12 @@ router.put('/:id', async (req, res) => {
     const normalizedPhone = whatsapp_number
       ? normalizePhone(whatsapp_number)
       : existing.whatsapp_number;
+
+    if (!isValidInternationalPhone(normalizedPhone)) {
+      return res.status(400).json({
+        error: "Numéro WhatsApp invalide. Indiquez l'indicatif pays + le numéro (ex: +237 690 11 22 33).",
+      });
+    }
 
     // Si le numéro change, on vérifie qu'il n'appartient pas déjà à un autre client actif
     if (normalizedPhone !== existing.whatsapp_number) {

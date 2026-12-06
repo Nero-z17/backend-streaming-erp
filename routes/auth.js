@@ -1,30 +1,48 @@
 // ============================================================================
 // backend/routes/auth.js
-// Rôle : Gérer la connexion classique (OWNER/USER), la connexion 1-clic au
-//        mode Démo Portfolio, et la vérification de session (/verify).
-// Sécurité : La route publique /register a été volontairement supprimée pour
-//            empêcher n'importe qui de créer un compte sur ton serveur.
+// Rôle : Authentification complète SaaS pour Nero Compta :
+//        1. POST /register      -> Inscription Email + MDP + envoi OTP 6 chiffres
+//        2. POST /verify-email  -> Validation du code OTP -> JWT
+//        3. POST /resend-otp    -> Renvoi d'un nouveau code OTP
+//        4. POST /google        -> Connexion / Inscription 1-clic Google OAuth
+//        5. POST /login         -> Connexion classique (email ou username)
+//        6. POST /onboarding    -> Choix username + langue + devise + templates
+//        7. POST /demo          -> Connexion 1-clic au compte Démo Portfolio
+//        8. GET  /verify        -> Vérification de session au chargement (F5)
 // ============================================================================
 
 import express from 'express';
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import { OAuth2Client } from 'google-auth-library';
 import prisma from '../db.js';
 import { verifyToken } from '../middleware/auth.js';
+import { sendVerificationOtpEmail } from '../utils/mailer.js';
 
 const router = express.Router();
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 /**
- * Génère un jeton JWT signé contenant l'ID, le nom d'utilisateur et le rôle.
- * Durée : 7 jours pour le propriétaire, 24h pour une session démo.
+ * Génère un code numérique aléatoire cryptographiquement sûr à 6 chiffres.
+ */
+function generateOtpCode() {
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+/**
+ * Hache un code OTP avec SHA-256 avant stockage en base (jamais stocké en clair).
+ */
+function hashOtp(code) {
+  return crypto.createHash('sha256').update(String(code)).digest('hex');
+}
+
+/**
+ * Signe un jeton JWT sécurisé pour l'utilisateur.
  */
 function signAuthToken(user) {
   const secret = process.env.JWT_SECRET;
-  if (!secret) {
-    throw new Error("JWT_SECRET manquant dans .env.");
-  }
-
-  const expiresIn = user.role === 'DEMO' ? '24h' : '7d';
+  if (!secret) throw new Error('JWT_SECRET manquant dans .env.');
 
   return jwt.sign(
     {
@@ -33,31 +51,362 @@ function signAuthToken(user) {
       role: user.role,
     },
     secret,
-    { expiresIn }
+    { expiresIn: user.role === 'DEMO' ? '24h' : '7d' }
   );
 }
 
 /**
- * POST /api/auth/login
- * Connexion classique par username + password sur la table User V2.
+ * Formate l'objet public utilisateur envoyé au frontend (zéro donnée sensible).
  */
+function formatPublicUser(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    avatar_url: user.avatar_url,
+    role: user.role,
+    language: user.language,
+    currency: user.currency,
+    email_verified: user.email_verified,
+    onboarding_completed: user.onboarding_completed,
+  };
+}
+
+/**
+ * Crée les 5 modèles WhatsApp par défaut dans la langue choisie lors de l'onboarding.
+ */
+async function seedDefaultTemplatesForUser(userId, language = 'fr') {
+  const existingCount = await prisma.messageTemplate.count({ where: { user_id: userId } });
+  if (existingCount > 0) return;
+
+  const templatesFr = [
+    {
+      type: 'DELIVERY',
+      name: 'Livraison accès standard',
+      is_default: true,
+      content:
+        "Bonjour {client},\n\nVoici vos accès {service} :\nEmail : {email}\nMot de passe : {password}\nÉcran : {profile}\nPIN : {pin}\nValide jusqu'au : {end_date}",
+    },
+    {
+      type: 'REMINDER',
+      name: 'Relance avant expiration',
+      is_default: true,
+      content:
+        "Bonjour {client},\n\nVotre abonnement {service} arrive à expiration le {end_date}. Souhaitez-vous le renouveler ?",
+    },
+    {
+      type: 'EXPIRED',
+      name: 'Abonnement expiré',
+      is_default: true,
+      content:
+        "Bonjour {client},\n\nVotre accès {service} a expiré le {end_date}. Faites-nous signe pour le réactiver.",
+    },
+    {
+      type: 'UNPAID',
+      name: 'Rappel de solde restant',
+      is_default: true,
+      content:
+        "Bonjour {client},\n\nIl reste un solde de {remaining} FCFA à régler pour votre abonnement {service}. Merci d'avance.",
+    },
+    {
+      type: 'SWAP',
+      name: 'Migration de compte',
+      is_default: true,
+      content:
+        "Bonjour {client},\n\nNous avons migré votre accès {service} sur un nouveau compte :\nEmail : {email}\nMot de passe : {password}\nÉcran : {profile}\nPIN : {pin}",
+    },
+  ];
+
+  const templatesEn = [
+    {
+      type: 'DELIVERY',
+      name: 'Standard access delivery',
+      is_default: true,
+      content:
+        'Hello {client},\n\nHere are your {service} credentials:\nEmail: {email}\nPassword: {password}\nProfile: {profile}\nPIN: {pin}\nValid until: {end_date}',
+    },
+    {
+      type: 'REMINDER',
+      name: 'Renewal reminder',
+      is_default: true,
+      content:
+        'Hello {client},\n\nYour {service} subscription expires on {end_date}. Would you like to renew it?',
+    },
+    {
+      type: 'EXPIRED',
+      name: 'Expired notice',
+      is_default: true,
+      content:
+        'Hello {client},\n\nYour {service} access expired on {end_date}. Let us know whenever you want to reactivate it.',
+    },
+    {
+      type: 'UNPAID',
+      name: 'Balance reminder',
+      is_default: true,
+      content:
+        'Hello {client},\n\nThere is a remaining balance of {remaining} for your {service} subscription. Thank you!',
+    },
+    {
+      type: 'SWAP',
+      name: 'Account migration',
+      is_default: true,
+      content:
+        'Hello {client},\n\nYour {service} access has been moved to a new account:\nEmail: {email}\nPassword: {password}\nProfile: {profile}\nPIN: {pin}',
+    },
+  ];
+
+  const chosen = language === 'en' ? templatesEn : templatesFr;
+  await prisma.messageTemplate.createMany({
+    data: chosen.map((t) => ({ ...t, user_id: userId })),
+  });
+}
+
+// ============================================================================
+// 1. INSCRIPTION EMAIL + MOT DE PASSE + ENVOI CODE OTP 6 CHIFFRES
+// ============================================================================
+router.post('/register', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+      return res.status(400).json({ error: "L'adresse email et le mot de passe sont obligatoires." });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return res.status(400).json({ error: "Adresse email invalide." });
+    }
+
+    if (password.length < 8) {
+      return res.status(400).json({
+        error: "Le mot de passe doit contenir au moins 8 caractères.",
+      });
+    }
+
+    const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+
+    // Si l'email existe et est déjà vérifié, on refuse la création en double
+    if (existing && existing.email_verified) {
+      return res.status(409).json({ error: "Un compte utilise déjà cette adresse email." });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    const otpCode = generateOtpCode();
+    const otpExpiresAt = new Date(Date.now() + 15 * 60 * 1000); // Valable 15 minutes
+
+    // Si le compte existait mais n'avait pas fini sa vérification OTP, on le met à jour proprement
+    if (existing && !existing.email_verified) {
+      await prisma.user.update({
+        where: { id: existing.id },
+        data: {
+          password_hash: passwordHash,
+          email_otp_hash: hashOtp(otpCode),
+          email_otp_expires_at: otpExpiresAt,
+        },
+      });
+    } else {
+      await prisma.user.create({
+        data: {
+          email: normalizedEmail,
+          password_hash: passwordHash,
+          role: 'USER',
+          email_verified: false,
+          onboarding_completed: false,
+          email_otp_hash: hashOtp(otpCode),
+          email_otp_expires_at: otpExpiresAt,
+        },
+      });
+    }
+
+    // Envoi du vrai email HTML avec le code à 6 chiffres
+    await sendVerificationOtpEmail(normalizedEmail, otpCode);
+
+    res.status(201).json({
+      message: "Un code de vérification à 6 chiffres a été envoyé à votre adresse email.",
+      email: normalizedEmail,
+    });
+  } catch (error) {
+    console.error('[POST /auth/register] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de l'inscription ou de l'envoi de l'email." });
+  }
+});
+
+// ============================================================================
+// 2. VALIDATION DU CODE OTP 6 CHIFFRES
+// ============================================================================
+router.post('/verify-email', async (req, res) => {
+  try {
+    const { email, code } = req.body;
+
+    if (!email || !code) {
+      return res.status(400).json({ error: "Email et code de vérification requis." });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+
+    if (!user || !user.email_otp_hash || !user.email_otp_expires_at) {
+      return res.status(400).json({ error: "Code invalide ou aucune demande en cours." });
+    }
+
+    if (new Date() > new Date(user.email_otp_expires_at)) {
+      return res.status(400).json({
+        error: "Ce code a expiré. Demandez un nouveau code.",
+        code: 'OTP_EXPIRED',
+      });
+    }
+
+    // Comparaison sécurisée du hash du code saisi avec celui en base
+    if (hashOtp(String(code).trim()) !== user.email_otp_hash) {
+      return res.status(400).json({ error: "Code de vérification incorrect." });
+    }
+
+    const verifiedUser = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        email_verified: true,
+        email_otp_hash: null,
+        email_otp_expires_at: null,
+      },
+    });
+
+    const token = signAuthToken(verifiedUser);
+
+    res.json({
+      message: "Adresse email vérifiée avec succès.",
+      token,
+      user: formatPublicUser(verifiedUser),
+    });
+  } catch (error) {
+    console.error('[POST /auth/verify-email] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la vérification du code." });
+  }
+});
+
+// ============================================================================
+// 3. RENVOI D'UN NOUVEAU CODE OTP
+// ============================================================================
+router.post('/resend-otp', async (req, res) => {
+  try {
+    const { email } = req.body;
+    if (!email) return res.status(400).json({ error: "Email requis." });
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+
+    if (!user || user.email_verified) {
+      return res.status(400).json({ error: "Aucun compte en attente de vérification pour cet email." });
+    }
+
+    const otpCode = generateOtpCode();
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        email_otp_hash: hashOtp(otpCode),
+        email_otp_expires_at: new Date(Date.now() + 15 * 60 * 1000),
+      },
+    });
+
+    await sendVerificationOtpEmail(normalizedEmail, otpCode);
+    res.json({ message: "Nouveau code envoyé par email." });
+  } catch (error) {
+    console.error('[POST /auth/resend-otp] Erreur :', error);
+    res.status(500).json({ error: "Impossible de renvoyer le code." });
+  }
+});
+
+// ============================================================================
+// 4. CONNEXION / INSCRIPTION 1-CLIC AVEC GOOGLE (OAuth 2.0 ID Token)
+// ============================================================================
+router.post('/google', async (req, res) => {
+  try {
+    const { credential } = req.body;
+
+    if (!credential) {
+      return res.status(400).json({ error: "Jeton Google manquant." });
+    }
+
+    if (!process.env.GOOGLE_CLIENT_ID) {
+      return res.status(500).json({
+        error: "GOOGLE_CLIENT_ID n'est pas encore configuré sur le serveur.",
+      });
+    }
+
+    // Vérification cryptographique officielle du token auprès des serveurs Google
+    const ticket = await googleClient.verifyIdToken({
+      idToken: credential,
+      audience: process.env.GOOGLE_CLIENT_ID,
+    });
+
+    const payload = ticket.getPayload();
+    const googleId = payload.sub;
+    const email = payload.email?.toLowerCase();
+    const avatarUrl = payload.picture || null;
+
+    if (!email || !payload.email_verified) {
+      return res.status(400).json({ error: "Compte Google sans adresse email vérifiée." });
+    }
+
+    // Recherche par google_id OU par email existant
+    let user = await prisma.user.findFirst({
+      where: { OR: [{ google_id: googleId }, { email }] },
+    });
+
+    if (user) {
+      // Si l'utilisateur existait déjà par email, on lie son google_id et on valide son email
+      user = await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          google_id: user.google_id || googleId,
+          avatar_url: user.avatar_url || avatarUrl,
+          email_verified: true,
+        },
+      });
+    } else {
+      // Création automatique d'un nouveau compte (passera ensuite par l'écran Onboarding)
+      user = await prisma.user.create({
+        data: {
+          email,
+          google_id: googleId,
+          avatar_url: avatarUrl,
+          role: 'USER',
+          email_verified: true,
+          onboarding_completed: false,
+        },
+      });
+    }
+
+    const token = signAuthToken(user);
+
+    res.json({
+      token,
+      user: formatPublicUser(user),
+    });
+  } catch (error) {
+    console.error('[POST /auth/google] Erreur :', error);
+    res.status(401).json({ error: "Échec de l'authentification Google." });
+  }
+});
+
+// ============================================================================
+// 5. CONNEXION CLASSIQUE (accepte Email OU Username)
+// ============================================================================
 router.post('/login', async (req, res) => {
   try {
-    const { username, password } = req.body;
+    const { identifier, username, password } = req.body;
+    const loginKey = (identifier || username || '').trim();
 
-    // Validation basique des champs reçus
-    if (!username || !password) {
+    if (!loginKey || !password) {
       return res.status(400).json({ error: "Identifiant et mot de passe requis." });
     }
 
-    // Recherche de l'utilisateur dans PostgreSQL (nouvelle table User)
-    const user = await prisma.user.findUnique({
-      where: { username: username.trim() },
+    const user = await prisma.user.findFirst({
+      where: {
+        OR: [{ username: loginKey }, { email: loginKey.toLowerCase() }],
+      },
     });
 
-    // Même message d'erreur si l'utilisateur n'existe pas ou si le mot de passe est faux
-    // (évite qu'un attaquant puisse deviner quels noms d'utilisateur existent)
-    if (!user) {
+    if (!user || !user.password_hash) {
       return res.status(401).json({ error: "Identifiants invalides." });
     }
 
@@ -66,88 +415,108 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ error: "Identifiants invalides." });
     }
 
-    const token = signAuthToken(user);
-
-    // On renvoie le token + le profil public (jamais password_hash ni telegram_bot_token)
-    res.json({
-      token,
-      user: {
-        id: user.id,
-        username: user.username,
+    // Si le compte a été créé par email mais jamais validé par OTP
+    if (!user.email_verified && user.role === 'USER') {
+      return res.status(403).json({
+        error: "Veuillez d'abord valider votre adresse email avec le code reçu.",
+        code: 'EMAIL_NOT_VERIFIED',
         email: user.email,
-        role: user.role,
-        currency: user.currency,
-      },
-    });
+      });
+    }
+
+    const token = signAuthToken(user);
+    res.json({ token, user: formatPublicUser(user) });
   } catch (error) {
-    console.error('[Auth Login] Erreur :', error);
+    console.error('[POST /auth/login] Erreur :', error);
     res.status(500).json({ error: "Erreur interne lors de la connexion." });
   }
 });
 
-/**
- * POST /api/auth/demo
- * Connexion 1-clic au compte vitrine DEMO depuis la Landing Page.
- * Le compte DEMO est protégé en lecture seule par blockDemoWrites.
- */
-router.post('/demo', async (req, res) => {
+// ============================================================================
+// 6. ONBOARDING POST-INSCRIPTION (Username + Langue + Devise + Templates)
+// ============================================================================
+router.post('/onboarding', verifyToken, async (req, res) => {
   try {
-    // On récupère le premier utilisateur ayant le rôle DEMO dans la base
-    const demoUser = await prisma.user.findFirst({
-      where: { role: 'DEMO' },
-    });
+    const { username, language = 'fr', currency = 'FCFA' } = req.body;
 
-    if (!demoUser) {
-      return res.status(404).json({
-        error: "Le mode démo n'est pas encore initialisé sur ce serveur.",
+    if (!username || username.trim().length < 3) {
+      return res.status(400).json({
+        error: "Le nom d'utilisateur doit contenir au moins 3 caractères.",
       });
     }
 
-    const token = signAuthToken(demoUser);
+    const cleanUsername = username.trim();
 
-    res.json({
-      token,
-      user: {
-        id: demoUser.id,
-        username: demoUser.username,
-        role: demoUser.role,
-        currency: demoUser.currency,
+    // Vérifie que ce nom d'utilisateur n'est pas déjà pris par un autre compte
+    const taken = await prisma.user.findFirst({
+      where: {
+        username: { equals: cleanUsername, mode: 'insensitive' },
+        id: { not: req.user.id },
       },
     });
+
+    if (taken) {
+      return res.status(409).json({ error: "Ce nom d'utilisateur est déjà pris." });
+    }
+
+    const chosenLang = language === 'en' ? 'en' : 'fr';
+
+    const updatedUser = await prisma.user.update({
+      where: { id: req.user.id },
+      data: {
+        username: cleanUsername,
+        language: chosenLang,
+        currency: currency.trim() || 'FCFA',
+        onboarding_completed: true,
+      },
+    });
+
+    // Injection des 5 modèles WhatsApp par défaut dans la langue choisie
+    await seedDefaultTemplatesForUser(updatedUser.id, chosenLang);
+
+    // On génère un nouveau token à jour avec le username choisi
+    const token = signAuthToken(updatedUser);
+
+    res.json({
+      message: "Profil configuré avec succès.",
+      token,
+      user: formatPublicUser(updatedUser),
+    });
   } catch (error) {
-    console.error('[Auth Demo] Erreur :', error);
+    console.error('[POST /auth/onboarding] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la configuration du profil." });
+  }
+});
+
+// ============================================================================
+// 7. CONNEXION 1-CLIC MODE DÉMO PORTFOLIO
+// ============================================================================
+router.post('/demo', async (req, res) => {
+  try {
+    const demoUser = await prisma.user.findFirst({ where: { role: 'DEMO' } });
+    if (!demoUser) {
+      return res.status(404).json({ error: "Le mode démo n'est pas initialisé." });
+    }
+
+    const token = signAuthToken(demoUser);
+    res.json({ token, user: formatPublicUser(demoUser) });
+  } catch (error) {
+    console.error('[POST /auth/demo] Erreur :', error);
     res.status(500).json({ error: "Impossible d'ouvrir la session démo." });
   }
 });
 
-/**
- * GET /api/auth/verify
- * Appelé par le frontend au chargement (F5) pour vérifier que la session est
- * toujours valide et récupérer les préférences à jour de l'utilisateur.
- */
+// ============================================================================
+// 8. VÉRIFICATION DE SESSION (F5)
+// ============================================================================
 router.get('/verify', verifyToken, async (req, res) => {
   try {
-    // On vérifie que l'utilisateur existe toujours en base
-    const user = await prisma.user.findUnique({
-      where: { id: req.user.id },
-      select: {
-        id: true,
-        username: true,
-        email: true,
-        role: true,
-        currency: true,
-        alert_days_before: true,
-        telegram_chat_id: true,
-      },
-    });
+    const user = await prisma.user.findUnique({ where: { id: req.user.id } });
+    if (!user) return res.status(401).json({ error: "Utilisateur introuvable." });
 
-    if (!user) {
-      return res.status(401).json({ error: "Compte utilisateur introuvable." });
-    }
-
-    res.status(200).json({ valid: true, user });
+    res.status(200).json({ valid: true, user: formatPublicUser(user) });
   } catch (error) {
-    console.error('[Auth Verify] Erreur :', error);
+    console.error('[GET /auth/verify] Erreur :', error);
     res.status(500).json({ error: "Erreur lors de la vérification de session." });
   }
 });

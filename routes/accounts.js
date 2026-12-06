@@ -237,6 +237,82 @@ router.post('/profiles/:sourceProfileId/swap', async (req, res) => {
   }
 });
 
+
+/**
+ * POST /api/accounts/renew-batch
+ * Renouvelle en 1 clic tous les comptes sélectionnés (ou tous les comptes ACTIFS
+ * arrivant à échéance dans <= 7 jours si account_ids n'est pas fourni).
+ */
+router.post('/renew-batch', async (req, res) => {
+  try {
+    const { account_ids } = req.body || {};
+    const now = new Date();
+    const in7Days = new Date(now);
+    in7Days.setDate(in7Days.getDate() + 7);
+    in7Days.setHours(23, 59, 59, 999);
+
+    // Récupère les comptes ciblés appartenant à l'utilisateur connecté
+    const accountsToRenew = await prisma.account.findMany({
+      where: {
+        user_id: req.user.id,
+        deleted_at: null,
+        status: 'ACTIVE',
+        ...(Array.isArray(account_ids) && account_ids.length > 0
+          ? { id: { in: account_ids } }
+          : { next_renewal_date: { lte: in7Days } }),
+      },
+    });
+
+    if (accountsToRenew.length === 0) {
+      return res.status(400).json({ error: "Aucun compte actif à renouveler pour le moment." });
+    }
+
+    // Transaction atomique : crée chaque AccountPayment et avance chaque échéance d'1 mois
+    await prisma.$transaction(async (tx) => {
+      for (const acc of accountsToRenew) {
+        const baseStart =
+          acc.next_renewal_date && new Date(acc.next_renewal_date) > now
+            ? new Date(acc.next_renewal_date)
+            : now;
+        const nextDate = addMonthsSafe(baseStart, 1);
+
+        await tx.accountPayment.create({
+          data: {
+            user_id: req.user.id,
+            account_id: acc.id,
+            amount: acc.default_cost,
+            paid_at: now,
+            period_start: baseStart,
+            period_end: nextDate,
+            note: 'Renouvellement groupé',
+          },
+        });
+
+        await tx.account.update({
+          where: { id: acc.id },
+          data: { next_renewal_date: nextDate, status: 'ACTIVE', paused_at: null },
+        });
+      }
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'ACCOUNT',
+      entityId: 'BATCH',
+      action: 'RENEWED_BATCH',
+      details: { count: accountsToRenew.length },
+    });
+
+    res.json({
+      message: `${accountsToRenew.length} compte(s) renouvelé(s) avec succès.`,
+      count: accountsToRenew.length,
+    });
+  } catch (error) {
+    console.error('[POST /accounts/renew-batch] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors du renouvellement groupé." });
+  }
+});
+
 // ============================================================================
 // 2. ROUTES PRINCIPALES : COMPTES FOURNISSEURS (Account)
 // ============================================================================
@@ -347,16 +423,35 @@ router.post('/', async (req, res) => {
       });
     }
 
+    // Anti-doublon strict : interdit deux comptes ACTIFS avec le même email sur le même service
+    const duplicateEmail = await prisma.account.findFirst({
+      where: {
+        user_id: req.user.id,
+        service_id,
+        deleted_at: null,
+        email: { equals: email.trim(), mode: 'insensitive' },
+      },
+    });
+
+    if (duplicateEmail) {
+      return res.status(409).json({
+        error: `Un compte actif sur ${service.name} utilise déjà l'adresse "${email.trim()}".`,
+      });
+    }
+
     const startDateObj = start_date ? new Date(start_date) : new Date();
     const resolvedBillingDay = billing_day
       ? Math.min(31, Math.max(1, parseInt(billing_day, 10)))
       : startDateObj.getDate();
 
     // Prochain renouvellement exact = startDate + 1 mois sécurisé
-    const nextRenewal = addMonthsSafe(startDateObj, 1);
     const parsedCost = parseInt(default_cost, 10);
+    const shouldPayNow = Boolean(create_initial_payment) && parsedCost > 0;
 
-    // Transaction atomique : compte + 1er paiement fournisseur enregistrés ensemble
+    // Si payé maintenant -> ACTIF avec prochaine échéance à +1 mois.
+    // Si NON payé -> PAUSED (en attente de paiement), next_renewal_date = null, aucun client affectable.
+    const nextRenewal = shouldPayNow ? addMonthsSafe(startDateObj, 1) : null;
+
     const createdAccount = await prisma.$transaction(async (tx) => {
       const account = await tx.account.create({
         data: {
@@ -370,7 +465,8 @@ router.post('/', async (req, res) => {
           default_cost: parsedCost,
           billing_day: resolvedBillingDay,
           next_renewal_date: nextRenewal,
-          status: 'ACTIVE',
+          status: shouldPayNow ? 'ACTIVE' : 'PAUSED',
+          paused_at: shouldPayNow ? null : new Date(),
           notes: notes || null,
           metadata: metadata || undefined,
         },
@@ -379,8 +475,7 @@ router.post('/', async (req, res) => {
         },
       });
 
-      // Enregistrement automatique du 1er paiement fournisseur (compta exacte dès le jour 1)
-      if (create_initial_payment && parsedCost > 0) {
+      if (shouldPayNow) {
         await tx.accountPayment.create({
           data: {
             user_id: req.user.id,
@@ -389,7 +484,6 @@ router.post('/', async (req, res) => {
             paid_at: startDateObj,
             period_start: startDateObj,
             period_end: nextRenewal,
-            payment_method: card_info ? 'Carte enregistrée' : null,
             note: 'Paiement initial à la création du compte',
           },
         });
@@ -439,6 +533,24 @@ router.put('/:id', async (req, res) => {
 
     if (!existing) {
       return res.status(404).json({ error: "Compte fournisseur introuvable." });
+    }
+
+    // Si l'email est modifié, vérifie qu'aucun autre compte actif du même service ne l'utilise
+    if (email && email.trim().toLowerCase() !== existing.email.toLowerCase()) {
+      const duplicate = await prisma.account.findFirst({
+        where: {
+          user_id: req.user.id,
+          service_id: existing.service_id,
+          deleted_at: null,
+          id: { not: id },
+          email: { equals: email.trim(), mode: 'insensitive' },
+        },
+      });
+      if (duplicate) {
+        return res.status(409).json({
+          error: `Un autre compte actif utilise déjà l'adresse "${email.trim()}".`,
+        });
+      }
     }
 
     const updated = await prisma.account.update({
@@ -507,10 +619,18 @@ router.patch('/:id/status', async (req, res) => {
 
     const existing = await prisma.account.findFirst({
       where: { id, user_id: req.user.id, deleted_at: null },
+      include: { _count: { select: { account_payments: { where: { deleted_at: null } } } } },
     });
 
     if (!existing) {
       return res.status(404).json({ error: "Compte fournisseur introuvable." });
+    }
+
+    // Interdit de passer en ACTIVE un compte qui n'a encore jamais été payé
+    if (status === 'ACTIVE' && existing._count.account_payments === 0 && !existing.next_renewal_date) {
+      return res.status(400).json({
+        error: "Ce compte n'a pas encore été payé. Utilisez « Payer & Activer » pour enregistrer le 1er mois.",
+      });
     }
 
     // Gestion propre de paused_at et de la date de renouvellement lors d'une reprise

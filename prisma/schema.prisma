@@ -76,11 +76,18 @@ enum ExpenseCategory {
 
 model User {
   id                           String            @id @default(uuid())
-  username                     String            @unique
+  username                     String?           @unique
   email                        String?           @unique
-  password_hash                String
-  role                         UserRole          @default(OWNER)
+  password_hash                String?           // Null si inscription uniquement via Google
+  google_id                    String?           @unique
+  avatar_url                   String?
+  role                         UserRole          @default(USER)
+  language                     String            @default("fr") // 'fr' ou 'en'
   currency                     String            @default("FCFA")
+  email_verified               Boolean           @default(false)
+  email_otp_hash               String?           // Code OTP 6 chiffres haché (jamais en clair)
+  email_otp_expires_at         DateTime?
+  onboarding_completed         Boolean           @default(false)
   telegram_bot_token_encrypted String?
   telegram_chat_id             String?
   alert_days_before            Int               @default(3)

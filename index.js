@@ -13,6 +13,7 @@ import cors from 'cors';
 import { verifyToken, blockDemoWrites } from './middleware/auth.js';
 
 // Importation de tous les modules de routes V2
+import aiRoutes from './routes/ai.js';
 import authRoutes from './routes/auth.js';
 import servicesRoutes from './routes/services.js';
 import accountsRoutes from './routes/accounts.js';
@@ -61,6 +62,7 @@ app.use('/api/alertes-telegram', telegramAlertsRoutes);
 // ----------------------------------------------------------------------------
 const protectedMiddlewares = [verifyToken, blockDemoWrites];
 
+app.use('/api/ai', verifyToken, aiRoutes);
 app.use('/api/services', ...protectedMiddlewares, servicesRoutes);
 app.use('/api/accounts', ...protectedMiddlewares, accountsRoutes);
 app.use('/api/clients', ...protectedMiddlewares, clientsRoutes);

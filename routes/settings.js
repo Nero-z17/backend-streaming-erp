@@ -65,7 +65,7 @@ router.get('/profile', async (req, res) => {
  */
 router.put('/profile', async (req, res) => {
   try {
-    const { email, currency, telegram_bot_token, telegram_chat_id, alert_days_before } = req.body;
+    const { email, currency, language, telegram_bot_token, telegram_chat_id, alert_days_before } = req.body;
 
     const existing = await prisma.user.findUnique({ where: { id: req.user.id } });
     if (!existing) return res.status(404).json({ error: "Utilisateur introuvable." });
@@ -75,6 +75,7 @@ router.put('/profile', async (req, res) => {
       data: {
         email: email !== undefined ? (email ? email.trim() : null) : existing.email,
         currency: currency ? currency.trim() : existing.currency,
+        language: language === 'en' ? 'en' : language === 'fr' ? 'fr' : existing.language,
         telegram_chat_id:
           telegram_chat_id !== undefined
             ? telegram_chat_id
@@ -154,6 +155,132 @@ router.post('/telegram/test', async (req, res) => {
   } catch (error) {
     console.error('[POST /settings/telegram/test] Erreur :', error);
     res.status(500).json({ error: "Impossible de contacter l'API Telegram." });
+  }
+});
+
+
+/**
+ * POST /api/settings/telegram/send-now
+ * Envoie immédiatement sur Telegram le vrai bilan opérationnel du jour
+ * (abonnements à relancer, impayés en cours, comptes fournisseurs à renouveler).
+ */
+router.post('/telegram/send-now', async (req, res) => {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: req.user.id } });
+    const botToken = user?.telegram_bot_token_encrypted
+      ? decrypt(user.telegram_bot_token_encrypted)
+      : process.env.TELEGRAM_BOT_TOKEN;
+    const chatId = user?.telegram_chat_id || process.env.TELEGRAM_CHAT_ID;
+
+    if (!botToken || !chatId) {
+      return res.status(400).json({
+        error: "Configurez d'abord votre Token Bot Telegram et votre Chat ID.",
+      });
+    }
+
+    const isEn = user?.language === 'en';
+    const locale = isEn ? 'en-US' : 'fr-FR';
+    const currency = user?.currency || 'FCFA';
+    const daysWindow = user?.alert_days_before || 3;
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const limitDate = new Date(today);
+    limitDate.setDate(limitDate.getDate() + daysWindow);
+    limitDate.setHours(23, 59, 59, 999);
+
+    const in7Days = new Date(today);
+    in7Days.setDate(in7Days.getDate() + 7);
+    in7Days.setHours(23, 59, 59, 999);
+
+    // Récupération des urgences exactes de l'utilisateur
+    const [expiringSubs, unpaidSubs, accountsToRenew] = await Promise.all([
+      prisma.subscription.findMany({
+        where: {
+          user_id: req.user.id,
+          deleted_at: null,
+          status: 'ACTIVE',
+          end_date: { gte: today, lte: limitDate },
+        },
+        include: { client: true, service: true },
+        orderBy: { end_date: 'asc' },
+      }),
+      prisma.subscription.findMany({
+        where: {
+          user_id: req.user.id,
+          deleted_at: null,
+          payment_status: { in: ['PENDING', 'PARTIAL'] },
+        },
+        include: { client: true, service: true },
+      }),
+      prisma.account.findMany({
+        where: {
+          user_id: req.user.id,
+          deleted_at: null,
+          status: 'ACTIVE',
+          next_renewal_date: { lte: in7Days },
+        },
+        include: { service: true },
+        orderBy: { next_renewal_date: 'asc' },
+      }),
+    ]);
+
+    const unpaidTotal = unpaidSubs.reduce(
+      (sum, s) => sum + Math.max(0, s.agreed_price - s.amount_paid),
+      0
+    );
+
+    // Construction du message propre (sans surcharge)
+    const lines = [
+      isEn
+        ? `Nero Compta — Daily Alert (${new Date().toLocaleDateString(locale)})`
+        : `Nero Compta — Bilan du jour (${new Date().toLocaleDateString(locale)})`,
+      '',
+      isEn
+        ? `Expiring soon (${daysWindow}d): ${expiringSubs.length}`
+        : `Expirations proches (${daysWindow} j) : ${expiringSubs.length}`,
+      ...expiringSubs.slice(0, 10).map(
+        (s) =>
+          `- ${s.client.name} (${s.service.name}) -> ${new Date(s.end_date).toLocaleDateString(locale)}`
+      ),
+      '',
+      isEn
+        ? `Unpaid balances: ${unpaidSubs.length} (${unpaidTotal.toLocaleString(locale)} ${currency})`
+        : `Impayes a encaisser : ${unpaidSubs.length} (${unpaidTotal.toLocaleString(locale)} ${currency})`,
+      ...unpaidSubs.slice(0, 10).map((s) => {
+        const due = Math.max(0, s.agreed_price - s.amount_paid);
+        return `- ${s.client.name} (${s.service.name}) : ${due.toLocaleString(locale)} ${currency}`;
+      }),
+      '',
+      isEn
+        ? `Provider accounts to renew (7d): ${accountsToRenew.length}`
+        : `Comptes fournisseurs a renouveler (7 j) : ${accountsToRenew.length}`,
+      ...accountsToRenew.slice(0, 10).map(
+        (a) =>
+          `- ${a.label || a.email} (${a.service?.name || ''}) -> ${new Date(a.next_renewal_date).toLocaleDateString(locale)}`
+      ),
+    ];
+
+    const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: lines.join('\n'),
+      }),
+    });
+
+    if (!tgRes.ok) {
+      const errBody = await tgRes.text();
+      return res.status(400).json({ error: `Erreur Telegram : ${errBody}` });
+    }
+
+    res.json({
+      message: isEn ? 'Daily Telegram report sent!' : 'Bilan du jour envoyé sur Telegram !',
+    });
+  } catch (error) {
+    console.error('[POST /settings/telegram/send-now] Erreur :', error);
+    res.status(500).json({ error: "Impossible d'envoyer le bilan Telegram." });
   }
 });
 

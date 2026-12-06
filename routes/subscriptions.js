@@ -243,10 +243,45 @@ router.post('/', async (req, res) => {
           deleted_at: null,
           account: { user_id: req.user.id, service_id: service.id, deleted_at: null },
         },
+        include: {
+          account: {
+            select: {
+              status: true,
+              created_at: true,
+              account_payments: {
+                where: { deleted_at: null },
+                orderBy: { period_start: 'asc' },
+                take: 1,
+                select: { period_start: true },
+              },
+            },
+          },
+        },
       });
       if (!profile) {
         return res.status(404).json({ error: "Profil introuvable pour ce service." });
       }
+      if (profile.account.status !== 'ACTIVE') {
+        return res.status(400).json({
+          error: "Impossible d'affecter un client sur un compte non payé, en pause ou expiré.",
+        });
+      }
+
+      // Vérifie que la date de début de l'abonnement n'est pas antérieure à la date de début/création du compte
+      const subStartDay = new Date(start_date || new Date());
+      subStartDay.setHours(0, 0, 0, 0);
+
+      const rawAccountOrigin =
+        profile.account.account_payments?.[0]?.period_start || profile.account.created_at;
+      const accountOriginDay = new Date(rawAccountOrigin);
+      accountOriginDay.setHours(0, 0, 0, 0);
+
+      if (subStartDay < accountOriginDay) {
+        return res.status(400).json({
+          error: `La date de début de l'abonnement ne peut pas être antérieure au début du compte (${accountOriginDay.toLocaleDateString('fr-FR')}).`,
+        });
+      }
+
       resolvedProfileId = profile.id;
     }
 
@@ -532,69 +567,114 @@ router.post('/:id/renew', async (req, res) => {
 
 /**
  * POST /api/subscriptions/:id/deliver
- * Livraison d'accès WhatsApp en 1 clic :
- * - Déchiffre les identifiants du compte associé (si ACCOUNT_BASED)
- * - Remplit automatiquement le modèle WhatsApp 'DELIVERY' par défaut de l'utilisateur
- * - Horodate delivered_at en base + journalise l'action
- * - Renvoie le message prêt à l'emploi + l'URL wa.me complète
+ * Prépare le message WhatsApp d'envoi d'accès.
+ * Distingue strictement les services ACCOUNT_BASED (avec email/mdp/profil/PIN)
+ * des services DIRECT (ex: forfaits Orange Data, sans identifiants ni écran).
  */
 router.post('/:id/deliver', async (req, res) => {
   try {
     const { id } = req.params;
-    const { template_id } = req.body || {};
+    const { template_id, language } = req.body || {};
 
-    const sub = await prisma.subscription.findFirst({
-      where: { id, user_id: req.user.id, deleted_at: null },
-      include: {
-        client: true,
-        service: true,
-        profile: { include: { account: true } },
-      },
-    });
+    const [sub, owner] = await Promise.all([
+      prisma.subscription.findFirst({
+        where: { id, user_id: req.user.id, deleted_at: null },
+        include: {
+          client: true,
+          service: true,
+          profile: { include: { account: true } },
+        },
+      }),
+      prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { language: true, currency: true },
+      }),
+    ]);
 
     if (!sub) {
-      return res.status(404).json({ error: "Abonnement introuvable." });
+      return res.status(404).json({ error: 'Abonnement introuvable.' });
     }
 
-    // Récupération du modèle WhatsApp demandé, sinon le modèle DELIVERY par défaut
-    const template = template_id
-      ? await prisma.messageTemplate.findFirst({
-          where: { id: template_id, user_id: req.user.id },
-        })
-      : await prisma.messageTemplate.findFirst({
-          where: { user_id: req.user.id, type: 'DELIVERY' },
-          orderBy: { is_default: 'desc' },
-        });
+    const lang = (language || owner?.language || 'fr') === 'en' ? 'en' : 'fr';
+    const isEn = lang === 'en';
+    const locale = isEn ? 'en-US' : 'fr-FR';
+    const currency = owner?.currency || 'FCFA';
+    const isDirect = sub.service.type === 'DIRECT';
+
+    // 1. Récupération du modèle WhatsApp si pertinent
+    let template = null;
+    if (template_id) {
+      template = await prisma.messageTemplate.findFirst({
+        where: { id: template_id, user_id: req.user.id },
+      });
+    } else if (!isDirect) {
+      // Uniquement pour les services ACCOUNT_BASED : on prend le modèle DELIVERY par défaut
+      template = await prisma.messageTemplate.findFirst({
+        where: { user_id: req.user.id, type: 'DELIVERY' },
+        orderBy: { is_default: 'desc' },
+      });
+    } else {
+      // Pour un service DIRECT : on ne prend un modèle DELIVERY personnalisé QUE s'il
+      // ne contient pas de variables d'accès compte ({email}, {password}, {profile}, {pin})
+      const candidates = await prisma.messageTemplate.findMany({
+        where: { user_id: req.user.id, type: 'DELIVERY' },
+        orderBy: { is_default: 'desc' },
+      });
+      template =
+        candidates.find(
+          (tpl) =>
+            !tpl.content.includes('{email}') &&
+            !tpl.content.includes('{password}') &&
+            !tpl.content.includes('{profile}')
+        ) || null;
+    }
 
     const account = sub.profile?.account;
     const decryptedPassword = account ? decrypt(account.password_encrypted) : '';
     const remaining = Math.max(0, sub.agreed_price - sub.amount_paid);
-    const formattedEndDate = new Date(sub.end_date).toLocaleDateString('fr-FR');
+    const formattedEndDate = new Date(sub.end_date).toLocaleDateString(locale);
 
-    // Texte de secours si l'utilisateur a supprimé tous ses modèles DELIVERY
-    let message =
-      template?.content ||
-      (sub.service.type === 'ACCOUNT_BASED'
-        ? `Bonjour {client},\n\nVoici vos accès {service} :\nEmail : {email}\nMot de passe : {password}\nÉcran : {profile}\nPIN : {pin}\nValide jusqu'au : {end_date}`
-        : `Bonjour {client},\n\nVotre service {service} a bien été activé (valide jusqu'au {end_date}). Merci pour votre confiance.`);
+    // 2. Construction du message adapté au type de service (DIRECT vs ACCOUNT_BASED) et à la langue
+    let message = template?.content;
 
-    // Remplacement de toutes les variables dynamiques
+    if (!message) {
+      if (isDirect) {
+        // Message propre pour un service DIRECT (zéro email / mot de passe / PIN)
+        const balanceLine =
+          remaining > 0
+            ? isEn
+              ? `\nRemaining balance: ${remaining.toLocaleString(locale)} ${currency}`
+              : `\nReste à régler : ${remaining.toLocaleString(locale)} ${currency}`
+            : '';
+
+        message = isEn
+          ? `Hello {client},\n\nYour {service} service has been activated.\nValid until: {end_date}${balanceLine}\n\nThank you for your trust!`
+          : `Bonjour {client},\n\nVotre service {service} a bien été activé.\nValide jusqu'au : {end_date}${balanceLine}\n\nMerci pour votre confiance !`;
+      } else {
+        // Message complet pour un service ACCOUNT_BASED (streaming avec écran & PIN)
+        message = isEn
+          ? `Hello {client},\n\nHere are your {service} credentials:\nEmail: {email}\nPassword: {password}\nProfile: {profile}\nPIN: {pin}\nValid until: {end_date}`
+          : `Bonjour {client},\n\nVoici vos accès {service} :\nEmail : {email}\nMot de passe : {password}\nÉcran : {profile}\nPIN : {pin}\nValide jusqu'au : {end_date}`;
+      }
+    }
+
+    // 3. Remplacement des variables dynamiques
     const replacements = {
       '{client}': sub.client.name,
       '{service}': sub.service.name,
       '{email}': account?.email || '-',
       '{password}': decryptedPassword || '-',
       '{profile}': sub.profile?.name || '-',
-      '{pin}': sub.profile?.pin_code || 'Aucun',
+      '{pin}': sub.profile?.pin_code || (isEn ? 'None' : 'Aucun'),
       '{end_date}': formattedEndDate,
-      '{remaining}': remaining.toLocaleString('fr-FR'),
+      '{remaining}': remaining.toLocaleString(locale),
     };
 
     for (const [token, value] of Object.entries(replacements)) {
       message = message.replaceAll(token, value);
     }
 
-    // Horodatage de la livraison en base
+    // 4. Horodatage de l'envoi d'accès en base
     const deliveredAt = new Date();
     await prisma.subscription.update({
       where: { id },
@@ -606,10 +686,9 @@ router.post('/:id/deliver', async (req, res) => {
       entityType: 'SUBSCRIPTION',
       entityId: id,
       action: 'DELIVERED',
-      details: { client: sub.client.name, service: sub.service.name },
+      details: { client: sub.client.name, service: sub.service.name, type: sub.service.type },
     });
 
-    // Nettoyage du numéro pour construire le lien direct WhatsApp (wa.me)
     const cleanPhone = sub.client.whatsapp_number.replace(/\D/g, '');
     const whatsappUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
 
@@ -620,7 +699,96 @@ router.post('/:id/deliver', async (req, res) => {
     });
   } catch (error) {
     console.error('[POST /subscriptions/:id/deliver] Erreur :', error);
-    res.status(500).json({ error: "Erreur lors de la préparation de la livraison WhatsApp." });
+    res.status(500).json({ error: "Erreur lors de la préparation de l'envoi d'accès." });
+  }
+});
+
+
+/**
+ * POST /api/subscriptions/:id/migrate
+ * Migre UN SEUL abonnement/client vers un autre écran (du même compte ou d'un
+ * autre compte du même service). Renvoie les nouveaux identifiants + lien WhatsApp.
+ * Body : { target_profile_id: "..." }
+ */
+router.post('/:id/migrate', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { target_profile_id } = req.body;
+
+    if (!target_profile_id) {
+      return res.status(400).json({ error: "Veuillez choisir un écran de destination." });
+    }
+
+    const sub = await prisma.subscription.findFirst({
+      where: { id, user_id: req.user.id, deleted_at: null },
+      include: {
+        client: true,
+        service: true,
+        profile: { include: { account: true } },
+      },
+    });
+
+    if (!sub) return res.status(404).json({ error: "Abonnement introuvable." });
+
+    if (sub.service.type !== 'ACCOUNT_BASED') {
+      return res.status(400).json({ error: "La migration ne concerne que les services à comptes/écrans." });
+    }
+
+    if (sub.profile_id === target_profile_id) {
+      return res.status(400).json({ error: "Le client est déjà sur cet écran." });
+    }
+
+    // Vérifie que l'écran cible appartient à l'utilisateur et au même service
+    const targetProfile = await prisma.profile.findFirst({
+      where: {
+        id: target_profile_id,
+        deleted_at: null,
+        account: { user_id: req.user.id, service_id: sub.service_id, deleted_at: null },
+      },
+      include: { account: true },
+    });
+
+    if (!targetProfile) {
+      return res.status(404).json({ error: "Écran de destination introuvable pour ce service." });
+    }
+
+    if (targetProfile.account.status !== 'ACTIVE') {
+      return res.status(400).json({
+        error: "Impossible de migrer vers un compte non payé, en pause ou expiré.",
+      });
+    }
+
+    const updated = await prisma.subscription.update({
+      where: { id },
+      data: { profile_id: target_profile_id },
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'SUBSCRIPTION',
+      entityId: id,
+      action: 'MIGRATED',
+      details: {
+        client: sub.client.name,
+        from: `${sub.profile?.account?.email || '-'} / ${sub.profile?.name || '-'}`,
+        to: `${targetProfile.account.email} / ${targetProfile.name}`,
+      },
+    });
+
+    const newPassword = decrypt(targetProfile.account.password_encrypted);
+    const endDateStr = new Date(sub.end_date).toLocaleDateString('fr-FR');
+    const cleanPhone = sub.client.whatsapp_number.replace(/\D/g, '');
+    const waMessage = `Bonjour ${sub.client.name},\n\nVotre accès ${sub.service.name} a été migré vers un nouvel écran :\nEmail : ${targetProfile.account.email}\nMot de passe : ${newPassword}\nÉcran : ${targetProfile.name}\nPIN : ${targetProfile.pin_code || 'Aucun'}\nDate de fin inchangée : ${endDateStr}`;
+
+    res.json({
+      message: `${sub.client.name} migré vers ${targetProfile.account.label || targetProfile.account.email} (${targetProfile.name}).`,
+      subscription: updated,
+      whatsapp_url: `https://wa.me/${cleanPhone}?text=${encodeURIComponent(waMessage)}`,
+      whatsapp_message: waMessage,
+    });
+  } catch (error) {
+    console.error('[POST /subscriptions/:id/migrate] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la migration du client." });
   }
 });
 

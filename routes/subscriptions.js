@@ -778,8 +778,32 @@ router.post('/:id/migrate', async (req, res) => {
     const newPassword = decrypt(targetProfile.account.password_encrypted);
     const endDateStr = new Date(sub.end_date).toLocaleDateString('fr-FR');
     const cleanPhone = sub.client.whatsapp_number.replace(/\D/g, '');
-    const waMessage = `Bonjour ${sub.client.name},\n\nVotre accès ${sub.service.name} a été migré vers un nouvel écran :\nEmail : ${targetProfile.account.email}\nMot de passe : ${newPassword}\nÉcran : ${targetProfile.name}\nPIN : ${targetProfile.pin_code || 'Aucun'}\nDate de fin inchangée : ${endDateStr}`;
 
+    // Lit le modèle SWAP configuré dans Paramètres > Modèles WhatsApp s'il existe
+    const swapTemplate = await prisma.messageTemplate.findFirst({
+      where: { user_id: req.user.id, type: 'SWAP' },
+      orderBy: { is_default: 'desc' },
+    });
+
+    let waMessage =
+      swapTemplate?.content ||
+      `Bonjour {client},\n\nVotre accès {service} a été migré vers un nouvel écran :\nEmail : {email}\nMot de passe : {password}\nÉcran : {profile}\nPIN : {pin}\nDate de fin inchangée : {end_date}`;
+
+    const replacements = {
+      '{client}': sub.client.name,
+      '{service}': sub.service.name,
+      '{email}': targetProfile.account.email,
+      '{password}': newPassword || '-',
+      '{profile}': targetProfile.name,
+      '{pin}': targetProfile.pin_code || 'Aucun',
+      '{end_date}': endDateStr,
+      '{remaining}': Math.max(0, sub.agreed_price - sub.amount_paid).toLocaleString('fr-FR'),
+    };
+
+    for (const [token, value] of Object.entries(replacements)) {
+      waMessage = waMessage.replaceAll(token, value);
+    }
+    
     res.json({
       message: `${sub.client.name} migré vers ${targetProfile.account.label || targetProfile.account.email} (${targetProfile.name}).`,
       subscription: updated,

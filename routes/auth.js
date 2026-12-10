@@ -18,7 +18,7 @@ import jwt from 'jsonwebtoken';
 import { OAuth2Client } from 'google-auth-library';
 import prisma from '../db.js';
 import { verifyToken } from '../middleware/auth.js';
-import { sendVerificationOtpEmail } from '../utils/mailer.js';
+import { sendVerificationOtpEmail, sendPasswordResetOtpEmail } from '../utils/mailer.js';
 
 const router = express.Router();
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
@@ -31,10 +31,14 @@ function generateOtpCode() {
 }
 
 /**
- * Hache un code OTP avec SHA-256 avant stockage en base (jamais stocké en clair).
+ * Hache un code OTP avec SHA-256 en préfixant son usage ('verify' ou 'reset')
+ * afin qu'un code de réinitialisation ne puisse jamais valider un email et inversement.
  */
-function hashOtp(code) {
-  return crypto.createHash('sha256').update(String(code)).digest('hex');
+function hashOtp(code, purpose = 'verify') {
+  return crypto
+    .createHash('sha256')
+    .update(`${purpose}:${String(code).trim()}`)
+    .digest('hex');
 }
 
 /**
@@ -244,6 +248,10 @@ router.post('/verify-email', async (req, res) => {
 
     const normalizedEmail = email.trim().toLowerCase();
     const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    
+    if (user?.email_verified) {
+      return res.status(400).json({ error: "Cette adresse email est déjà vérifiée." });
+    }
 
     if (!user || !user.email_otp_hash || !user.email_otp_expires_at) {
       return res.status(400).json({ error: "Code invalide ou aucune demande en cours." });
@@ -314,6 +322,99 @@ router.post('/resend-otp', async (req, res) => {
     res.status(500).json({ error: "Impossible de renvoyer le code." });
   }
 });
+
+
+// ============================================================================
+// 3b. MOT DE PASSE OUBLIÉ — ENVOI DU CODE OTP DE RÉINITIALISATION
+// ============================================================================
+router.post('/forgot-password', async (req, res) => {
+  try {
+    const { email } = req.body;
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim().toLowerCase())) {
+      return res.status(400).json({ error: "Veuillez saisir une adresse email valide." });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+
+    // Sécurité anti-énumération : on ne révèle jamais si l'email existe en base.
+    // On n'envoie le code que si le compte existe et n'est pas le compte vitrine DEMO.
+    if (user && user.role !== 'DEMO') {
+      const otpCode = generateOtpCode();
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          email_otp_hash: hashOtp(otpCode, 'reset'),
+          email_otp_expires_at: new Date(Date.now() + 15 * 60 * 1000),
+        },
+      });
+      await sendPasswordResetOtpEmail(normalizedEmail, otpCode, user.language || 'fr');
+    }
+
+    res.json({
+      message:
+        "Si un compte est associé à cette adresse, un code à 6 chiffres vient d'être envoyé.",
+    });
+  } catch (error) {
+    console.error('[POST /auth/forgot-password] Erreur :', error);
+    res.status(500).json({ error: "Impossible de traiter la demande pour le moment." });
+  }
+});
+
+// ============================================================================
+// 3c. RÉINITIALISATION DU MOT DE PASSE AVEC LE CODE OTP
+// ============================================================================
+router.post('/reset-password', async (req, res) => {
+  try {
+    const { email, code, password } = req.body;
+
+    if (!email || !code || !password) {
+      return res.status(400).json({ error: "Email, code et nouveau mot de passe requis." });
+    }
+
+    if (password.length < 8) {
+      return res.status(400).json({
+        error: "Le nouveau mot de passe doit contenir au moins 8 caractères.",
+      });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+
+    if (!user || user.role === 'DEMO' || !user.email_otp_hash || !user.email_otp_expires_at) {
+      return res.status(400).json({ error: "Code invalide ou expiré." });
+    }
+
+    if (new Date() > new Date(user.email_otp_expires_at)) {
+      return res.status(400).json({
+        error: "Ce code a expiré. Demandez-en un nouveau.",
+        code: 'OTP_EXPIRED',
+      });
+    }
+
+    if (hashOtp(code, 'reset') !== user.email_otp_hash) {
+      return res.status(400).json({ error: "Code de réinitialisation incorrect." });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        password_hash: passwordHash,
+        email_verified: true,
+        email_otp_hash: null,
+        email_otp_expires_at: null,
+      },
+    });
+
+    res.json({ message: "Mot de passe réinitialisé avec succès. Vous pouvez vous connecter." });
+  } catch (error) {
+    console.error('[POST /auth/reset-password] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la réinitialisation du mot de passe." });
+  }
+});
+
 
 // ============================================================================
 // 4. CONNEXION / INSCRIPTION 1-CLIC AVEC GOOGLE (OAuth 2.0 ID Token)
